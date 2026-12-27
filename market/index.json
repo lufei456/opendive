@@ -61,7 +61,9 @@
           "version": "0.1.0",
           "publishTimestamp": 1798382610,
           "source": {
-            "type": "npm"
+            "type": "git",
+            "url": "https://github.com/lufei456/opendive",
+            "commit": "a8a4ab618cdf64db617a13023f7cd32395836a13"
           },
           "engines": {
             "dsh": ">=0.2.0-rc.1 <0.3.0-0"
