@@ -1,0 +1,64 @@
+{
+  "name": "dsh-opendive",
+  "version": "0.1.0",
+  "description": "OpenDive desktop control for DeepSeek Harness: screenshot, click, type, drag, scroll, launch apps and find controls via AT-SPI. Linux X11 and GNOME Wayland portals.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "opendive",
+    "computer-use",
+    "desktop-automation",
+    "screenshot",
+    "mcp",
+    "x11",
+    "at-spi",
+    "wayland"
+  ],
+  "type": "module",
+  "bin": {
+    "dsh-opendive-mcp": "./opendive-mcp/server.js"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "icon.png",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "opendive-mcp/server.js",
+    "opendive-mcp/lib",
+    "opendive-mcp/test/unit.test.mjs",
+    "opendive/dist/src",
+    "opendive/native/linux",
+    "opendive/LICENSE",
+    "opendive/package.json"
+  ],
+  "scripts": {
+    "test": "node --test opendive-mcp/test/unit.test.mjs"
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "icon": "icon.png",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.4.3",
+    "dbus-next": "0.10.2"
+  },
+  "license": "MIT",
+  "author": "fat-dragon",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lufei456/opendive.git"
+  },
+  "homepage": "https://github.com/lufei456/opendive#readme",
+  "bugs": {
+    "url": "https://github.com/lufei456/opendive/issues"
+  }
+}

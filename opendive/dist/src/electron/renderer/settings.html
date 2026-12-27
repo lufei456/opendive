@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+    <title>Opendive Settings</title>
+    <link rel="stylesheet" href="settings.css" />
+  </head>
+  <body>
+    <main class="glass" id="glass">
+      <header class="head">
+        <div class="brand">
+          <span class="orb" aria-hidden="true"><span></span></span>
+          <div>
+            <h1>Settings</h1>
+            <p id="activeLine" class="sub">Loading...</p>
+          </div>
+        </div>
+        <button id="close" class="close" type="button" title="Close (Esc)" aria-label="Close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" /></svg>
+        </button>
+      </header>
+
+      <div class="scroll">
+        <section class="card" style="--i: 0">
+          <div class="card-head">
+            <h2>Live session</h2>
+            <span class="chip" id="liveChip">...</span>
+          </div>
+          <label class="field">
+            <span>Provider</span>
+            <select id="liveProvider">
+              <option value="auto">Auto (best available key)</option>
+              <option value="gemini">Gemini Live</option>
+              <option value="openai">OpenAI Realtime</option>
+              <option value="openrouter">OpenRouter realtime</option>
+              <option value="none">Off</option>
+            </select>
+          </label>
+          <div class="grid2">
+            <label class="field">
+              <span>Gemini Live model</span>
+              <select id="geminiModel">
+                <option value="gemini-4-live">Gemini 4 Live</option>
+                <option value="gemini-3.8-live">Gemini 3.8 Live</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>OpenAI Realtime model</span>
+              <select id="openaiModel">
+                <option value="gpt-realtime-2.1">GPT Realtime 2.1</option>
+                <option value="gpt-realtime-2.1-mini">GPT Realtime 2.1 mini</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">
+            <span>OpenRouter realtime model</span>
+            <select id="openrouterModel">
+              <option value="google/gemini-3.8-live">Gemini 3.8 Live</option>
+            </select>
+          </label>
+        </section>
+
+        <section class="card" style="--i: 1">
+          <div class="card-head">
+            <h2>Appearance</h2>
+            <span class="hint" id="glassLabel">Balanced</span>
+          </div>
+          <div class="glass-control">
+            <span class="glass-end">Solid</span>
+            <input id="glassRange" class="range" type="range" min="0" max="100" step="1" value="35" aria-label="Surface style from solid to liquid glass" />
+            <span class="glass-end">Liquid glass</span>
+          </div>
+          <p class="note">Applies to the island and settings panel together.</p>
+        </section>
+
+        <section class="card" style="--i: 2">
+          <div class="card-head">
+            <h2>API keys</h2>
+            <span class="hint">stored locally, never shown again</span>
+          </div>
+          <label class="field">
+            <span>Gemini <em id="geminiState" class="state">not set</em></span>
+            <input id="geminiKey" type="password" placeholder="Paste a new key to replace" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>OpenAI <em id="openaiState" class="state">not set</em></span>
+            <input id="openaiKey" type="password" placeholder="Paste a new key to replace" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>OpenRouter <em id="openrouterState" class="state">not set</em></span>
+            <input id="openrouterKey" type="password" placeholder="Paste a new key to replace" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>DeepSeek <em id="deepseekState" class="state">not set</em></span>
+            <input id="deepseekKey" type="password" placeholder="Optional fallback key" autocomplete="off" spellcheck="false" />
+          </label>
+          <p class="note">Keys stay on this device and are never shown again after saving.</p>
+        </section>
+
+        <section class="card" style="--i: 3">
+          <div class="card-head">
+            <h2>Voice and capture</h2>
+            <span class="chip" id="voiceChip">...</span>
+          </div>
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">Always listen on launch</div>
+              <div class="toggle-sub">Start the live session automatically when Opendive opens.</div>
+            </div>
+            <button id="alwaysListen" class="toggle" type="button" role="switch" aria-checked="false" title="Always listen">
+              <span class="knob"></span>
+            </button>
+          </div>
+          <div class="grid2">
+            <label class="field">
+              <span>Microphone source</span>
+              <input id="voiceInput" type="text" spellcheck="false" autocomplete="off" />
+            </label>
+            <div class="field">
+              <span>Speech-to-text</span>
+              <div class="readonly" id="voiceAsr">...</div>
+            </div>
+          </div>
+          <div class="field">
+            <span>Capture</span>
+            <div class="readonly" id="captureInfo">...</div>
+          </div>
+        </section>
+
+        <section class="card" id="chromeA11yCard" style="--i: 4" hidden>
+          <div class="card-head">
+            <h2>Chrome accessibility</h2>
+            <span class="chip off" id="chromeA11yChip">Action needed</span>
+          </div>
+          <p class="note" id="chromeA11yNote"></p>
+          <p class="note" id="chromeA11yFlag"></p>
+          <p class="note" id="chromeA11yConfirm">Enabling accessibility restarts Chrome and reopens your tabs. Save anything important in Chrome first.</p>
+          <div class="chrome-actions">
+            <button id="chromeA11yEnable" class="btn primary" type="button">Enable Chrome accessibility</button>
+          </div>
+        </section>
+
+        <section class="card" style="--i: 4">
+          <div class="card-head">
+            <h2>Today's session</h2>
+            <span class="hint" id="sessionMeta"></span>
+          </div>
+          <div class="session-row">
+            <span id="historyCount">0 entries</span>
+            <button id="clearHistory" class="btn subtle" type="button">Clear session</button>
+          </div>
+          <div class="shortcuts" id="shortcuts"></div>
+        </section>
+
+        <section class="card" style="--i: 5">
+          <div class="card-head">
+            <h2>Updates</h2>
+            <span class="chip off" id="updateChip">Idle</span>
+          </div>
+          <div class="update-row">
+            <div>
+              <div class="toggle-title">Opendive <span id="version">0.2.1</span></div>
+              <div class="toggle-sub" id="updateMessage">Check for a newer release from GitHub.</div>
+            </div>
+            <div class="update-actions">
+              <button id="updateCheck" class="btn subtle" type="button">Check</button>
+              <button id="updateDownload" class="btn primary" type="button" hidden>Download</button>
+              <button id="updateInstall" class="btn primary" type="button" hidden>Install and restart</button>
+            </div>
+          </div>
+          <div class="update-progress" id="updateProgress" hidden><span id="updateBar"></span></div>
+          <p class="note">Your keys, preferences, and today's session stay on this device across updates.</p>
+        </section>
+
+        <div class="footer-note">
+          <span>Opendive <span id="versionFooter">0.2.1</span></span>
+          <span>Keys never leave this machine except to their provider.</span>
+        </div>
+      </div>
+
+      <footer class="actions">
+        <span id="saveNote" class="save-note">Changes saved.</span>
+        <button id="save" class="btn primary" type="button">Save changes</button>
+      </footer>
+    </main>
+    <script src="settings.js"></script>
+  </body>
+</html>

@@ -1,0 +1,4162 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+/**
+ * Opendive Electron shell (TypeScript compiled to CommonJS).
+ *
+ * Windows:
+ *   - bar: small always-on-top control bar (prompt, Start/Stop, status, confirm)
+ *   - overlay: full-screen transparent click-through layer for annotations/halos
+ *
+ * The heavy lifting lives in Node core modules: portal.ts (Wayland eyes+hands),
+ * capture.ts (GStreamer/PipeWire frames), model/ (DeepSeek Flash actor) and
+ * core/session.ts (observe -> decide -> gate -> execute).
+ */
+const electron_1 = require("electron");
+const node_child_process_1 = require("node:child_process");
+const fs = __importStar(require("node:fs"));
+const path = __importStar(require("node:path"));
+const config_1 = require("../config");
+const logger_1 = require("../core/logger");
+const session_1 = require("../core/session");
+const frames_1 = require("../core/frames");
+const frameDiff_1 = require("../core/frameDiff");
+const policy_1 = require("../core/policy");
+const targeting_1 = require("../core/targeting");
+const atspiBridge_1 = require("../core/atspiBridge");
+const localLane_1 = require("../core/localLane");
+const ocr_1 = require("../core/ocr");
+const liveCommands_1 = require("../core/liveCommands");
+const live_1 = require("../live");
+const model_1 = require("../model");
+const capture_1 = require("../platform/capture");
+const injector_1 = require("../platform/injector");
+const native_1 = require("../platform/native");
+const portal_1 = require("../platform/portal");
+const voice_1 = require("../voice");
+// XWayland keeps transparent always-on-top overlays, positioning and
+// click-through predictable on GNOME Wayland.
+electron_1.app.commandLine.appendSwitch("ozone-platform", "x11");
+electron_1.app.commandLine.appendSwitch("class", "Opendive");
+// Software compositing avoids GPU process crashes under XWayland on this laptop.
+electron_1.app.disableHardwareAcceleration();
+electron_1.app.commandLine.appendSwitch("disable-gpu");
+if (!electron_1.app.requestSingleInstanceLock()) {
+    electron_1.app.quit();
+}
+electron_1.app.on("second-instance", () => {
+    if (bar) {
+        if (bar.isMinimized())
+            bar.restore();
+        bar.show();
+        bar.focus();
+    }
+});
+const cfg = (0, config_1.loadConfig)();
+electron_1.app.setName("Opendive");
+electron_1.app.setDesktopName("opendive.desktop");
+electron_1.app.setAppUserModelId("io.github.bot-hari-01.opendive");
+function appVersion() {
+    try {
+        const pkg = JSON.parse(fs.readFileSync(path.join(cfg.repoRoot, "package.json"), "utf8"));
+        if (pkg && typeof pkg.version === "string" && pkg.version)
+            return pkg.version;
+    }
+    catch {
+        /* fall through */
+    }
+    return electron_1.app.getVersion();
+}
+const APP_ICON_PATH = electron_1.app.isPackaged ? path.join(process.resourcesPath, "icon.png") : path.join(cfg.repoRoot, "build", "icon.png");
+const APP_ICON = fs.existsSync(APP_ICON_PATH) ? APP_ICON_PATH : undefined;
+let bar = null;
+let overlay = null;
+let settingsWin = null;
+let tray = null;
+let liveProviderPreference = "auto";
+let running = false;
+let activeAbort = null;
+let activeSession = null;
+let activePortal = null;
+let activeCapture = null;
+let taskHidesUi = false;
+let voiceListener = null;
+let voiceAbort = null;
+let voiceTranscribing = false;
+let voicePaused = !cfg.alwaysListen;
+let voiceRestartTimer = null;
+let liveBackend = null;
+let livePortal = null;
+let liveCapture = null;
+let liveBus = null;
+let liveNativeFrames = null;
+let liveExecutor = null;
+let liveMic = null;
+let liveAbort = null;
+let liveRestartTimer = null;
+let liveResumeHandle = null;
+let liveAec = null;
+let liveAudioGate = null;
+let liveLastToolResultAt = 0;
+let liveSpeechEndedAt = 0;
+// Tool answers by call id, so a call re-delivered after a reconnect is never
+// executed twice (Freefall's answered-call cache).
+const liveAnsweredCalls = new Map();
+// Background planner delegation (Freefall's live `task` tool).
+let liveDelegateAbort = null;
+let liveDelegateSession = null;
+let liveDelegateRunning = false;
+let liveDelegateTask = "";
+let liveDelegateCallId = null;
+let liveActiveCallId = null;
+const liveInFlightCalls = new Set();
+let liveActLockOwner = null;
+let liveMicToken = null;
+let liveInputAccum = "";
+const livePendingNotes = [];
+let liveReconnectAttempts = 0;
+let liveStableTimer = null;
+let liveAecCleanup = Promise.resolve();
+let liveLastFrameSentAt = 0;
+let liveLastActionAt = 0;
+let liveLastActThumb = null;
+let liveLastActionBeforeThumb = null;
+let liveLastActionBeforeJpeg = null;
+let liveModelFrameThumb = null;
+let chromeAccessibility = {
+    running: false,
+    exposed: true,
+    forceRendererAccessibility: false,
+    helperAvailable: true,
+    warning: "",
+    checkedAt: 0,
+};
+let chromeAccessibilityWarned = false;
+let chromeAccessibilityTimer = null;
+let chromeRestartInProgress = false;
+let atspiBridge = null;
+let liveLocalListener = null;
+let liveLocalToken = null;
+let liveLocalRestartTimer = null;
+let liveLocalRecent = [];
+let liveStarting = false;
+let liveReady = false;
+let liveUserSpeaking = false;
+let liveActionAbort = null;
+let liveAgentText = "";
+let liveResumeAfterTask = false;
+let liveLastActKey = "";
+let liveActRepeats = 0;
+let livePendingUser = "";
+let liveHistory = [];
+function liveHistoryPath() {
+    return path.join(cfg.configDir, "live-history.json");
+}
+function loadLiveHistory() {
+    try {
+        const raw = JSON.parse(fs.readFileSync(liveHistoryPath(), "utf8"));
+        if (Array.isArray(raw)) {
+            const now = Date.now();
+            // Keep a rolling day session; old entries expire automatically.
+            liveHistory = raw
+                .filter((x) => x &&
+                typeof x.text === "string" &&
+                ["user", "agent", "action"].includes(x.role) &&
+                (!x.ts || now - Number(x.ts) < 24 * 60 * 60 * 1000))
+                .map((x) => ({
+                role: x.role,
+                text: x.text,
+                ts: typeof x.ts === "number" ? x.ts : now,
+            }))
+                .slice(-40);
+        }
+    }
+    catch {
+        liveHistory = [];
+    }
+}
+function saveLiveHistory() {
+    try {
+        fs.mkdirSync(cfg.configDir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(liveHistoryPath(), JSON.stringify(liveHistory, null, 2), { encoding: "utf8", mode: 0o600 });
+    }
+    catch {
+        /* non-fatal */
+    }
+}
+function rememberLive(role, text) {
+    const clean = String(text || "").trim().slice(0, 600);
+    if (!clean)
+        return;
+    const last = liveHistory[liveHistory.length - 1];
+    if (last && last.role === role && last.text === clean)
+        return;
+    liveHistory.push({ role, text: clean, ts: Date.now() });
+    if (liveHistory.length > 40)
+        liveHistory.splice(0, liveHistory.length - 40);
+    saveLiveHistory();
+}
+function liveHistoryPrompt() {
+    if (liveHistory.length === 0)
+        return "";
+    const lines = liveHistory
+        .slice(-18)
+        .map((h) => `${h.role === "user" ? "User" : h.role === "agent" ? "Assistant" : "Action"}: ${h.text}`);
+    return "\n\nRecent conversation and actions, persisted across reconnects and app restarts. Use this to understand follow-up requests:\n" + lines.join("\n");
+}
+let quitting = false;
+let confirmSeq = 0;
+let updateState = { status: "idle", message: "Not checked yet." };
+let autoUpdaterInstance = null;
+function getAutoUpdater() {
+    if (!electron_1.app.isPackaged)
+        return null;
+    if (!autoUpdaterInstance) {
+        // Lazy require: accessing electron-updater before packaging rejects the
+        // placeholder development version "0.0" as invalid semver.
+        const mod = require("electron-updater");
+        autoUpdaterInstance = mod.autoUpdater;
+    }
+    return autoUpdaterInstance;
+}
+const SETTINGS_FILE = path.join(cfg.configDir, "settings.json");
+const KEYS_FILE = path.join(cfg.configDir, "keys.json");
+const ALLOWED_LIVE_MODELS = {
+    geminiLiveModel: ["gemini-4-live", "gemini-3.8-live"],
+    openaiRealtimeModel: ["gpt-realtime-2.1", "gpt-realtime-2.1-mini"],
+    openrouterLiveModel: ["google/gemini-3.8-live"],
+};
+function readJsonFile(file) {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    }
+    catch {
+        return {};
+    }
+}
+function writeJsonFile(file, value) {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
+    try {
+        fs.chmodSync(file, 0o600);
+    }
+    catch {
+        /* non-fatal */
+    }
+}
+function resolveLiveProvider(preference) {
+    const pref = preference.toLowerCase();
+    const has = {
+        gemini: cfg.geminiApiKey.trim().length > 0,
+        openai: cfg.openaiApiKey.trim().length > 0,
+        openrouter: cfg.openrouterApiKey.trim().length > 0,
+    };
+    if (pref === "gemini" || pref === "openai" || pref === "openrouter")
+        return has[pref] ? pref : "none";
+    if (pref === "none")
+        return "none";
+    return has.gemini ? "gemini" : has.openrouter ? "openrouter" : has.openai ? "openai" : "none";
+}
+function applyStoredSettings() {
+    const keys = readJsonFile(KEYS_FILE);
+    if (typeof keys.geminiApiKey === "string" && keys.geminiApiKey.trim())
+        cfg.geminiApiKey = keys.geminiApiKey.trim();
+    if (typeof keys.openaiApiKey === "string" && keys.openaiApiKey.trim())
+        cfg.openaiApiKey = keys.openaiApiKey.trim();
+    if (typeof keys.openrouterApiKey === "string" && keys.openrouterApiKey.trim())
+        cfg.openrouterApiKey = keys.openrouterApiKey.trim();
+    if (typeof keys.deepseekApiKey === "string" && keys.deepseekApiKey.trim())
+        cfg.deepseekApiKey = keys.deepseekApiKey.trim();
+    if (typeof keys.nvidiaApiKey === "string" && keys.nvidiaApiKey.trim())
+        cfg.nvidiaApiKey = keys.nvidiaApiKey.trim();
+    const settings = readJsonFile(SETTINGS_FILE);
+    if (typeof settings.liveProvider === "string" && ["auto", "gemini", "openai", "openrouter", "none"].includes(settings.liveProvider)) {
+        liveProviderPreference = settings.liveProvider;
+    }
+    else {
+        liveProviderPreference = (process.env.OPENDIVE_LIVE_PROVIDER || "auto").trim().toLowerCase();
+    }
+    if (typeof settings.geminiLiveModel === "string" && ALLOWED_LIVE_MODELS.geminiLiveModel.includes(settings.geminiLiveModel)) {
+        cfg.geminiLiveModel = settings.geminiLiveModel;
+    }
+    if (typeof settings.openaiRealtimeModel === "string" && ALLOWED_LIVE_MODELS.openaiRealtimeModel.includes(settings.openaiRealtimeModel)) {
+        cfg.openaiRealtimeModel = settings.openaiRealtimeModel;
+    }
+    if (typeof settings.openrouterLiveModel === "string" && ALLOWED_LIVE_MODELS.openrouterLiveModel.includes(settings.openrouterLiveModel)) {
+        cfg.openrouterLiveModel = settings.openrouterLiveModel;
+    }
+    if (typeof settings.alwaysListen === "boolean")
+        cfg.alwaysListen = settings.alwaysListen;
+    if (typeof settings.voiceInput === "string" && settings.voiceInput.trim())
+        cfg.voiceInput = settings.voiceInput.trim();
+    if (typeof settings.glassLevel === "number" && Number.isFinite(settings.glassLevel)) {
+        cfg.glassLevel = Math.max(0, Math.min(100, Math.round(settings.glassLevel)));
+    }
+    cfg.liveProvider = resolveLiveProvider(liveProviderPreference);
+    cfg.liveConfigured = cfg.liveProvider !== "none";
+    refreshDerivedConfig();
+    voicePaused = !cfg.alwaysListen;
+}
+function refreshVoiceAsrProvider() {
+    const requested = (process.env.OPENDIVE_VOICE_ASR_PROVIDER || "auto").trim().toLowerCase();
+    const whisperAvailable = Boolean(cfg.whisperServerBin && cfg.whisperModel);
+    if (requested === "whisper" || requested === "local") {
+        cfg.voiceAsrProvider = whisperAvailable ? "whisper" : "none";
+    }
+    else if (requested === "deepseek") {
+        cfg.voiceAsrProvider = cfg.deepseekApiKey ? "deepseek" : "none";
+    }
+    else if (requested === "nim" || requested === "nvidia") {
+        cfg.voiceAsrProvider = cfg.nvidiaApiKey ? "nim" : "none";
+    }
+    else {
+        cfg.voiceAsrProvider = whisperAvailable
+            ? "whisper"
+            : cfg.deepseekApiKey
+                ? "deepseek"
+                : cfg.nvidiaApiKey
+                    ? "nim"
+                    : "none";
+    }
+    cfg.voiceConfigured = cfg.voiceAsrProvider !== "none";
+}
+function refreshDerivedConfig() {
+    refreshVoiceAsrProvider();
+    cfg.deepseekConfigured = cfg.deepseekApiKey.trim().length > 0;
+    cfg.nvidiaConfigured = cfg.nvidiaApiKey.trim().length > 0;
+    if (cfg.provider === "deepseek" && cfg.deepseekApiKey.trim()) {
+        cfg.apiKey = cfg.deepseekApiKey.trim();
+        cfg.actorConfigured = true;
+    }
+    else if (cfg.provider === "nim" && cfg.nvidiaApiKey.trim()) {
+        cfg.apiKey = cfg.nvidiaApiKey.trim();
+        cfg.actorConfigured = true;
+    }
+    else if (cfg.provider === "openrouter" && cfg.openrouterApiKey.trim() && !(process.env.OPENDIVE_API_KEY || "").trim()) {
+        cfg.apiKey = cfg.openrouterApiKey.trim();
+        cfg.actorConfigured = Boolean(cfg.baseURL && cfg.model);
+    }
+    else if (cfg.provider === "ollama") {
+        cfg.actorConfigured = Boolean(cfg.baseURL && cfg.model);
+    }
+    else if (cfg.provider === "compatible") {
+        cfg.actorConfigured = Boolean(cfg.apiKey && cfg.baseURL && cfg.model);
+    }
+}
+applyStoredSettings();
+const pendingConfirms = new Map();
+/**
+ * Experimental macOS and Windows screen capture via Electron desktopCapturer.
+ * Polls full-screen thumbnails into a FrameBus at the configured rate. Linux
+ * uses the portal and GStreamer pipeline instead.
+ */
+class DesktopCapturerFrames {
+    width;
+    height;
+    fps;
+    onError;
+    bus = new capture_1.FrameBus(3);
+    timer = null;
+    running = false;
+    busy = false;
+    constructor(width, height, fps, onError) {
+        this.width = width;
+        this.height = height;
+        this.fps = fps;
+        this.onError = onError;
+    }
+    start() {
+        if (this.running)
+            return;
+        this.running = true;
+        const tick = async () => {
+            if (!this.running)
+                return;
+            if (!this.busy) {
+                this.busy = true;
+                try {
+                    const sources = await electron_1.desktopCapturer.getSources({
+                        types: ["screen"],
+                        thumbnailSize: { width: this.width, height: this.height },
+                        fetchWindowIcons: false,
+                    });
+                    const primary = electron_1.screen.getPrimaryDisplay();
+                    const primaryId = String(primary.id);
+                    const source = sources.find((s) => String(s.display_id) === primaryId) || sources[0];
+                    if (source && !source.thumbnail.isEmpty()) {
+                        const jpeg = source.thumbnail.toJPEG(cfg.jpegQuality);
+                        this.bus.push(jpeg, this.width, this.height, { width: primary.size.width, height: primary.size.height });
+                    }
+                }
+                catch (err) {
+                    this.onError?.(err instanceof Error ? err.message : String(err));
+                }
+                this.busy = false;
+            }
+            if (this.running)
+                this.timer = setTimeout(() => void tick(), Math.max(50, Math.round(1000 / this.fps)));
+        };
+        void tick();
+    }
+    stop() {
+        this.running = false;
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+    }
+    latest() {
+        return this.bus.latest();
+    }
+    waitForNext(afterId, timeoutMs) {
+        return this.bus.waitForNext(afterId, timeoutMs);
+    }
+}
+function sendBar(event) {
+    if (process.env.OPENDIVE_DEBUG === "1")
+        console.error("[ui]", JSON.stringify(event));
+    if (bar && !bar.isDestroyed())
+        bar.webContents.send("opendive:event", event);
+}
+function sendOverlay(event) {
+    if (overlay && !overlay.isDestroyed())
+        overlay.webContents.send("opendive:overlay", event);
+}
+function setState(state, detail) {
+    sendBar({ type: "state", state, detail });
+    sendOverlay({ type: "status", state, detail });
+}
+function setBarFocusable(focusable) {
+    if (!bar || bar.isDestroyed())
+        return;
+    if (focusable) {
+        bar.setFocusable(true);
+        if (!taskHidesUi)
+            bar.showInactive();
+    }
+    else {
+        // Critical on Wayland: keyboard events from the portal go to the focused
+        // window. Give focus back to the target app before injecting keys.
+        bar.blur();
+        bar.setFocusable(false);
+    }
+}
+/** Hide the bar and overlay so screen capture and portal dialogs see only the desktop. */
+function hideAgentWindows() {
+    if (bar && !bar.isDestroyed())
+        bar.hide();
+    if (overlay && !overlay.isDestroyed())
+        overlay.hide();
+}
+function showAgentWindows(opts = {}) {
+    if (opts.showOverlay !== false && overlay && !overlay.isDestroyed())
+        overlay.showInactive();
+    if (bar && !bar.isDestroyed()) {
+        if (opts.focusable) {
+            bar.setAlwaysOnTop(true, "screen-saver");
+            bar.setFocusable(true);
+            bar.show();
+            bar.focus();
+        }
+        else {
+            bar.setAlwaysOnTop(true, "screen-saver");
+            bar.showInactive();
+            bar.moveTop();
+        }
+    }
+}
+function resolveConfirm(id, approved) {
+    const fn = pendingConfirms.get(id);
+    if (!fn)
+        return;
+    pendingConfirms.delete(id);
+    sendBar({ type: "confirm-clear", id });
+    fn(approved);
+}
+function requestConfirmation(question, signal) {
+    const id = ++confirmSeq;
+    sendBar({ type: "confirm", id, question });
+    return new Promise((resolve) => {
+        const finish = (approved) => {
+            if (!pendingConfirms.has(id))
+                return;
+            pendingConfirms.delete(id);
+            signal?.removeEventListener("abort", onAbort);
+            resolve(approved);
+        };
+        const onAbort = () => {
+            sendBar({ type: "confirm-clear", id });
+            finish(false);
+        };
+        pendingConfirms.set(id, finish);
+        if (signal) {
+            if (signal.aborted)
+                onAbort();
+            else
+                signal.addEventListener("abort", onAbort, { once: true });
+        }
+    });
+}
+function createWindows() {
+    const display = electron_1.screen.getPrimaryDisplay();
+    const b = display.bounds;
+    const rendererDir = path.join(__dirname, "renderer");
+    const preload = path.join(__dirname, "preload.js");
+    overlay = new electron_1.BrowserWindow({
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        frame: false,
+        transparent: true,
+        backgroundColor: "#00000000",
+        alwaysOnTop: true,
+        skipTaskbar: true,
+        focusable: false,
+        resizable: false,
+        movable: false,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        hasShadow: false,
+        show: false,
+        icon: APP_ICON,
+        webPreferences: {
+            preload,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: false,
+            backgroundThrottling: false,
+        },
+    });
+    overlay.setAlwaysOnTop(true, "screen-saver");
+    overlay.setIgnoreMouseEvents(true);
+    overlay.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    const fitOverlayToScreen = () => {
+        if (!overlay || overlay.isDestroyed())
+            return;
+        // Some XWayland window managers clamp non-fullscreen windows to the
+        // work area (excluding panel and dock). The cursor overlay must cover the
+        // full logical desktop so 0-1000 coordinates match portal input 1:1.
+        const full = electron_1.screen.getPrimaryDisplay().bounds;
+        overlay.setBounds({ x: full.x, y: full.y, width: full.width, height: full.height });
+        overlay.setFullScreen(true);
+    };
+    overlay.once("ready-to-show", () => {
+        fitOverlayToScreen();
+        if (!taskHidesUi)
+            overlay?.showInactive();
+    });
+    overlay.webContents.once("did-finish-load", () => {
+        fitOverlayToScreen();
+        if (!taskHidesUi)
+            overlay?.showInactive();
+    });
+    void overlay.loadFile(path.join(rendererDir, "overlay.html"));
+    const barWidth = 240;
+    const barHeight = 64;
+    bar = new electron_1.BrowserWindow({
+        width: barWidth,
+        height: barHeight,
+        x: b.x + Math.round((b.width - barWidth) / 2),
+        y: b.y + 14,
+        frame: false,
+        transparent: true,
+        backgroundColor: "#00000000",
+        alwaysOnTop: true,
+        skipTaskbar: true,
+        resizable: false,
+        movable: true,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        hasShadow: false,
+        show: false,
+        title: "Opendive",
+        icon: APP_ICON,
+        webPreferences: {
+            preload,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: false,
+            backgroundThrottling: false,
+        },
+    });
+    bar.setAlwaysOnTop(true, "screen-saver");
+    bar.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    bar.setMenuBarVisibility(false);
+    const keepBarOnTop = () => {
+        if (taskHidesUi)
+            return;
+        if (overlay && !overlay.isDestroyed() && overlay.isVisible()) {
+            overlay.setAlwaysOnTop(true, "screen-saver");
+            overlay.moveTop();
+        }
+        if (!bar || bar.isDestroyed() || !bar.isVisible())
+            return;
+        bar.setAlwaysOnTop(true, "screen-saver");
+        bar.moveTop();
+    };
+    bar.on("blur", () => setImmediate(keepBarOnTop));
+    bar.on("show", () => setImmediate(keepBarOnTop));
+    const topTimer = setInterval(keepBarOnTop, 800);
+    topTimer.unref?.();
+    bar.on("closed", () => clearInterval(topTimer));
+    bar.once("ready-to-show", () => {
+        if (!taskHidesUi)
+            bar?.showInactive();
+        bar?.setFocusable(false);
+    });
+    bar.webContents.once("did-finish-load", () => {
+        if (!taskHidesUi) {
+            bar?.showInactive();
+            bar?.moveTop();
+        }
+        // Never take keyboard focus on hover: the focused window must stay the
+        // app the agent is driving. The prompt enables focus on an explicit click.
+        bar?.setFocusable(false);
+    });
+    bar.on("closed", () => {
+        bar = null;
+        if (!quitting)
+            electron_1.app.quit();
+    });
+    void bar.loadFile(path.join(rendererDir, "bar.html"));
+}
+async function stopActive(reason) {
+    activeAbort?.abort();
+    activeSession?.stop();
+    for (const [id, fn] of pendingConfirms) {
+        pendingConfirms.delete(id);
+        sendBar({ type: "confirm-clear", id });
+        fn(false);
+    }
+    if (running) {
+        setState("stopped", reason);
+        sendOverlay({ type: "clear" });
+    }
+}
+function cleanupPlatform() {
+    const cap = activeCapture;
+    activeCapture = null;
+    if (cap)
+        void cap.stop();
+    const portal = activePortal;
+    activePortal = null;
+    if (portal)
+        void portal.close();
+}
+function writePidFile() {
+    try {
+        fs.mkdirSync(cfg.configDir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(cfg.configDir, "opendive.pid"), String(process.pid), "utf8");
+    }
+    catch {
+        /* non-fatal */
+    }
+}
+function removePidFile() {
+    try {
+        fs.rmSync(path.join(cfg.configDir, "opendive.pid"), { force: true });
+    }
+    catch {
+        /* ignore */
+    }
+}
+async function freshCoordinateReviewBoxes(_action, signal) {
+    if (process.platform !== "linux")
+        return [];
+    const grid = atspiToGrid(await atspiList(48, true, signal)).slice(0, 48);
+    return grid.map((item) => ({ box: item.box }));
+}
+async function runSession(opts) {
+    const logger = new logger_1.EventLogger(opts.label);
+    const ui = {
+        status: (state) => setState(state),
+        annotate: (action) => sendOverlay({ type: "annotate", action }),
+        confirm: async (question, signal) => {
+            const restoreHidden = taskHidesUi;
+            if (restoreHidden)
+                showAgentWindows({ focusable: true, showOverlay: false });
+            const approved = await requestConfirmation(question, signal);
+            if (restoreHidden && taskHidesUi) {
+                setBarFocusable(false);
+                hideAgentWindows();
+            }
+            return approved;
+        },
+        done: (summary) => {
+            sendBar({ type: "done", summary });
+            logger.write("ui.done", { summary });
+        },
+    };
+    const session = new session_1.AgentSession({
+        actor: opts.actor,
+        executor: opts.executor,
+        frames: opts.frames,
+        logger,
+        ui,
+        maxSteps: cfg.maxSteps,
+        settleMs: cfg.settleMs,
+        confirm: cfg.confirm,
+        localCommands: true,
+        coordinateReview: freshCoordinateReviewBoxes,
+        onEvent: (type, data) => {
+            if (type === "model.decision") {
+                sendBar({
+                    type: "step",
+                    step: data.step,
+                    action: data.action,
+                    ttftMs: data.ttftMs,
+                    totalMs: data.totalMs,
+                });
+            }
+            else if (type === "action.executed") {
+                const action = data.action;
+                if (["click", "double_click", "right_click"].includes(action.type)) {
+                    sendOverlay({ type: "halo", x: action.x, y: action.y, kind: action.type, ok: data.ok });
+                }
+                sendBar({
+                    type: "exec",
+                    step: data.step,
+                    action,
+                    ok: data.ok,
+                    error: data.error,
+                    execMs: data.execMs,
+                    ttftMs: data.ttftMs,
+                    totalMs: data.totalMs,
+                });
+            }
+            else if (type === "local.matched") {
+                sendBar({ type: "local", action: data.action });
+            }
+            else if (type === "action.done") {
+                sendBar({ type: "done", summary: String(data.summary || "Task complete.") });
+            }
+        },
+    });
+    activeSession = session;
+    try {
+        const result = await session.run(opts.task, opts.abort.signal);
+        logger.write("ui.result", { ok: result.ok, reason: result.reason, decision: result.decision, steps: result.steps });
+        sendBar({ type: "result", ok: result.ok, reason: result.reason, decision: result.decision, steps: result.steps });
+        if (!result.ok && result.decision === "error") {
+            setState("error", result.reason);
+        }
+        else if (result.decision === "stopped") {
+            setState("stopped", opts.abort.signal.aborted ? "Stopped by user" : undefined);
+        }
+        else {
+            setState("idle");
+        }
+        sendOverlay({ type: "clear" });
+    }
+    finally {
+        activeSession = null;
+    }
+}
+async function startTask(taskRaw, virtual) {
+    const task = String(taskRaw || "").trim();
+    if (!task)
+        return { ok: false, error: "Type a task first." };
+    if (running)
+        return { ok: false, error: "A task is already running." };
+    if (liveBackend || liveStarting) {
+        liveResumeAfterTask = !voicePaused;
+        cleanupLive();
+        if (liveRestartTimer) {
+            clearTimeout(liveRestartTimer);
+            liveRestartTimer = null;
+        }
+    }
+    running = true;
+    sendBar({ type: "session", running: true });
+    const abort = new AbortController();
+    activeAbort = abort;
+    if (voiceTranscribing)
+        voiceAbort?.abort();
+    setBarFocusable(false);
+    // Run asynchronously so the IPC call returns right away.
+    void (async () => {
+        let portal = null;
+        let capture = null;
+        let nativeFrames = null;
+        try {
+            // Instant local launches (open <app>, URLs) skip the model and the
+            // desktop portal entirely.
+            if (!virtual) {
+                const local = (0, policy_1.parseLocalCommand)(task);
+                if (local && local.action.type === "launch") {
+                    setState("working", `Opening ${local.action.target}...`);
+                    const frames = new frames_1.StaticFrameProvider((0, frames_1.syntheticFrame)(cfg.captureWidth, cfg.captureHeight));
+                    await runSession({
+                        actor: new model_1.MockActor(),
+                        executor: new injector_1.LocalLaunchExecutor(),
+                        frames,
+                        task,
+                        abort,
+                        label: "local",
+                    });
+                    return;
+                }
+            }
+            if (virtual) {
+                setState("working", "Simulated run - no desktop input");
+                const frame = (0, frames_1.syntheticFrame)(cfg.captureWidth, cfg.captureHeight);
+                const frames = new frames_1.StaticFrameProvider(frame);
+                const executor = new injector_1.VirtualExecutor({
+                    onAction: (a) => {
+                        if (a.type === "click" || a.type === "double_click" || a.type === "right_click") {
+                            sendOverlay({ type: "halo", x: a.x, y: a.y, kind: a.type, ok: true });
+                        }
+                    },
+                });
+                await runSession({ actor: new model_1.MockActor(), executor, frames, task, abort, label: "simulate" });
+                return;
+            }
+            if (!cfg.actorConfigured) {
+                throw new Error("No actor provider is configured. Add DEEPSEEK_API_KEY, NVIDIA_API_KEY, OPENDIVE_API_KEY, or select OPENDIVE_PROVIDER=openrouter|ollama|compatible in .env (gitignored), then restart Opendive - or tick Simulate for a dry run.");
+            }
+            // Live tasks: hide our own bar and overlay before the portal dialog,
+            // capture, or native screenshot so the model only sees the desktop.
+            taskHidesUi = true;
+            hideAgentWindows();
+            if (process.platform !== "linux") {
+                // Experimental macOS and Windows path: Electron desktopCapturer for
+                // frames and the OS-native input bridge for clicks and keys.
+                sendBar({ type: "actor", provider: cfg.provider, model: cfg.model });
+                setState("working", "Capturing the screen with Electron. Grant Screen Recording and Accessibility permissions if prompted.");
+                nativeFrames = new DesktopCapturerFrames(cfg.captureWidth, cfg.captureHeight, cfg.captureFps, (line) => sendBar({ type: "log", line }));
+                nativeFrames.start();
+                const first = await nativeFrames.waitForNext(null, 12_000);
+                if (!first) {
+                    throw new Error("No screen frame captured. On macOS grant Screen Recording to Opendive and restart it. On Windows make sure the desktop session is active and unlocked.");
+                }
+                const display = electron_1.screen.getPrimaryDisplay();
+                const scale = process.platform === "win32" ? display.scaleFactor || 1 : 1;
+                const helpersDir = electron_1.app.isPackaged ? path.join(process.resourcesPath, "native") : path.join(electron_1.app.getAppPath(), "native");
+                const nativeActor = new model_1.DeepSeekActor({
+                    apiKey: cfg.apiKey,
+                    baseURL: cfg.baseURL,
+                    model: cfg.model,
+                    maxTokens: 512,
+                    temperature: 0.1,
+                    timeoutMs: 60_000,
+                    maxRetries: 2,
+                    extraBody: cfg.provider === "nim" ? { chat_template_kwargs: { enable_thinking: false } } : undefined,
+                });
+                const nativeExecutor = new native_1.NativeExecutor({
+                    platform: process.platform,
+                    width: Math.round(display.size.width * scale),
+                    height: Math.round(display.size.height * scale),
+                    helpersDir,
+                });
+                sendBar({ type: "notice", message: `Experimental ${process.platform} backend active.` });
+                await runSession({ actor: nativeActor, executor: nativeExecutor, frames: nativeFrames, task, abort, label: `${process.platform}-live` });
+                return;
+            }
+            setState("waiting_for_user", "In the GNOME dialog: pick a screen, turn ON the Allow Remote Interaction switch (off by default), then click Share");
+            const saved = (0, config_1.loadPortalState)(cfg.configDir);
+            portal = await portal_1.PortalSession.open({
+                persist: true,
+                restoreToken: saved.restoreToken,
+                cursorMode: "embedded",
+                onStage: (stage) => {
+                    console.error("[portal]", stage);
+                    sendBar({ type: "stage", stage });
+                },
+            });
+            activePortal = portal;
+            if (portal.restoreToken && (portal.devices & 3) === 3) {
+                (0, config_1.savePortalState)(cfg.configDir, { restoreToken: portal.restoreToken });
+            }
+            if (abort.signal.aborted)
+                return;
+            const bus = new capture_1.FrameBus(3);
+            const logicalWidth = portal.stream.width || cfg.captureWidth;
+            const logicalHeight = portal.stream.height || cfg.captureHeight;
+            capture = new capture_1.GstPipeWireCapture({
+                nodeId: portal.stream.nodeId,
+                bus,
+                width: logicalWidth,
+                height: logicalHeight,
+                fps: cfg.captureFps,
+                jpegQuality: cfg.jpegQuality,
+                logicalWidth,
+                logicalHeight,
+                onLog: (line) => sendBar({ type: "log", line }),
+            });
+            activeCapture = capture;
+            capture.start();
+            const first = await bus.waitForNext(null, 12_000);
+            if (!first) {
+                throw new Error(`No screen frame captured. GStreamer: ${capture.stats().stderrTail.slice(-240) || "no output"}`);
+            }
+            setState("working", `actor: ${cfg.provider}:${cfg.model}`);
+            sendBar({ type: "actor", provider: cfg.provider, model: cfg.model });
+            const actor = new model_1.DeepSeekActor({
+                apiKey: cfg.apiKey,
+                baseURL: cfg.baseURL,
+                model: cfg.model,
+                maxTokens: 512,
+                temperature: 0.1,
+                timeoutMs: 60_000,
+                maxRetries: 2,
+                extraBody: cfg.provider === "nim" ? { chat_template_kwargs: { enable_thinking: false } } : undefined,
+            });
+            const executor = new injector_1.PortalExecutor(portal, { logicalWidth, logicalHeight });
+            await runSession({ actor, executor, frames: bus, task, abort, label: "live" });
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            console.error("[task] error:", message);
+            if (message.includes("cancelled") || abort.signal.aborted) {
+                setState("stopped", abort.signal.aborted ? "Stopped by user" : "Permission cancelled");
+                sendBar({ type: "done", summary: "Permission cancelled or stopped." });
+            }
+            else {
+                setState("error", message);
+                sendBar({ type: "error", message });
+            }
+        }
+        finally {
+            if (nativeFrames)
+                nativeFrames.stop();
+            const cap = capture;
+            if (cap)
+                await cap.stop().catch(() => { });
+            if (capture === cap)
+                activeCapture = null;
+            const p = portal;
+            if (p)
+                await p.close().catch(() => { });
+            if (portal === p)
+                activePortal = null;
+            if (activeCapture === null)
+                cleanupPlatform();
+            running = false;
+            activeAbort = null;
+            activeSession = null;
+            taskHidesUi = false;
+            setBarFocusable(false);
+            showAgentWindows();
+            sendOverlay({ type: "clear" });
+            sendBar({ type: "session", running: false });
+            if (liveResumeAfterTask && cfg.liveConfigured && !voicePaused) {
+                liveResumeAfterTask = false;
+                setTimeout(() => {
+                    if (!voicePaused && !liveBackend && !liveStarting)
+                        void startLiveSession();
+                }, 300);
+            }
+            else if (voiceListener && !voicePaused)
+                announceListening();
+        }
+    })();
+    return { ok: true };
+}
+/**
+ * Always-on voice input: one continuous ffmpeg stream with VAD.
+ * When an utterance ends, transcribe it (DeepSeek ASR by default, NIM fallback)
+ * and start the task. Listening resumes automatically after each command.
+ */
+function sendVoiceEvent(state, extra = {}) {
+    console.error("[voice]", state, extra.text ? `"${String(extra.text)}"` : extra.message ? String(extra.message) : "");
+    sendBar({ type: "voice", state, ...extra });
+}
+function announceListening() {
+    if (voicePaused || !cfg.voiceConfigured || running || voiceTranscribing)
+        return;
+    setState("listening");
+    sendOverlay({ type: "status", state: "listening" });
+    sendVoiceEvent("listening");
+}
+async function handleUtterance(wav, early) {
+    if (voiceTranscribing || voicePaused)
+        return;
+    voiceTranscribing = true;
+    let announceAfter = false;
+    const abort = new AbortController();
+    voiceAbort = abort;
+    try {
+        console.error("[voice] utterance", Math.round(Math.max(0, wav.length - 44) / 32), "ms");
+        if (process.env.OPENDIVE_VOICE_DEBUG === "1") {
+            try {
+                fs.mkdirSync("/tmp/opencode", { recursive: true });
+                fs.writeFileSync("/tmp/opencode/opendive-last-voice.wav", wav, { mode: 0o600 });
+            }
+            catch {
+                /* debug only */
+            }
+        }
+        sendVoiceEvent("transcribing");
+        let result = null;
+        if (early) {
+            try {
+                const earlyResult = await early;
+                if (abort.signal.aborted || voicePaused)
+                    return;
+                if (earlyResult && earlyResult.text) {
+                    result = {
+                        text: earlyResult.text,
+                        latencyMs: earlyResult.latencyMs ?? 0,
+                        model: earlyResult.model ?? "whisper-early",
+                    };
+                }
+            }
+            catch {
+                /* fall back to a full transcription */
+            }
+        }
+        if (!result) {
+            const asr = (0, voice_1.createTranscriber)({
+                provider: cfg.voiceAsrProvider,
+                deepseekApiKey: cfg.deepseekApiKey,
+                deepseekBaseURL: cfg.deepseekBaseURL,
+                nvidiaApiKey: cfg.nvidiaApiKey,
+                nvidiaBaseURL: cfg.nvidiaBaseURL,
+                nvidiaModel: cfg.voiceAsrModel,
+                whisperServerBin: cfg.whisperServerBin,
+                whisperModel: cfg.whisperModel,
+                whisperPort: cfg.whisperPort,
+            });
+            result = await asr.transcribe(wav, { signal: abort.signal });
+        }
+        if (abort.signal.aborted || voicePaused)
+            return;
+        sendOverlay({ type: "status", state: "idle" });
+        console.error("[voice] result", result.model, `${result.latencyMs}ms`, JSON.stringify(result.text));
+        if (!result.text) {
+            sendVoiceEvent("empty", { message: "Did not catch a command." });
+            announceAfter = true;
+            return;
+        }
+        sendBar({
+            type: "voice",
+            state: "transcript",
+            text: result.text,
+            latencyMs: result.latencyMs,
+            model: result.model,
+        });
+        if (cfg.voiceAutoSubmit) {
+            voiceTranscribing = false;
+            voiceAbort = null;
+            // Barge-in: a new command can arrive while the previous task is still
+            // unwinding. Stop it and wait briefly so the new task starts cleanly.
+            if (running)
+                await stopActive("Interrupted by voice");
+            for (let i = 0; i < 60 && running; i += 1)
+                await new Promise((r) => setTimeout(r, 60));
+            await startTask(result.text, false);
+            return;
+        }
+        sendVoiceEvent("idle");
+        setState("idle", `Heard: "${result.text}"`);
+    }
+    catch (err) {
+        const aborted = err instanceof Error && err.name === "AbortError";
+        sendOverlay({ type: "status", state: "idle" });
+        if (aborted || abort.signal.aborted) {
+            if (voicePaused)
+                setState("idle");
+            else if (voiceListener && !running)
+                announceListening();
+        }
+        else {
+            const message = err instanceof Error ? err.message : String(err);
+            console.error("[voice] error:", message);
+            sendVoiceEvent("error", { message });
+            setState("error", message);
+            setTimeout(() => {
+                if (voiceListener && !voicePaused && !running && !voiceTranscribing)
+                    announceListening();
+            }, 2500).unref?.();
+        }
+    }
+    finally {
+        if (voiceAbort === abort) {
+            voiceAbort = null;
+            voiceTranscribing = false;
+        }
+        if (announceAfter && voiceListener && !voicePaused && !running)
+            announceListening();
+    }
+}
+function makeEarlyWhisperTranscriber() {
+    if (!(cfg.voiceAsrProvider === "whisper" && cfg.whisperServerBin && cfg.whisperModel))
+        return null;
+    try {
+        const transcriber = (0, voice_1.createTranscriber)({
+            provider: "whisper",
+            whisperServerBin: cfg.whisperServerBin,
+            whisperModel: cfg.whisperModel,
+            whisperPort: cfg.whisperPort,
+        });
+        return {
+            transcriber,
+            early: (wav, opts) => transcriber.transcribe(wav, { signal: opts?.signal }),
+        };
+    }
+    catch (err) {
+        console.error("[voice] early whisper unavailable:", err instanceof Error ? err.message : String(err));
+        return null;
+    }
+}
+function startListening() {
+    if (!cfg.voiceConfigured || voicePaused || voiceListener)
+        return;
+    if (voiceRestartTimer) {
+        clearTimeout(voiceRestartTimer);
+        voiceRestartTimer = null;
+    }
+    // Early transcription during the silence hangover only when local Whisper is
+    // the selected ASR backend; network ASR keeps the normal utterance path.
+    const earlyWhisper = makeEarlyWhisperTranscriber();
+    const listener = new voice_1.ContinuousVoiceListener({
+        input: cfg.voiceInput,
+        maxMs: cfg.voiceMaxMs,
+        silenceMs: cfg.voiceSilenceMs,
+        startTimeoutMs: cfg.voiceStartTimeoutMs,
+        earlyTranscribe: earlyWhisper?.early,
+        onSpeech: () => {
+            if (voicePaused)
+                return;
+            if (running) {
+                // Voice barge-in: user speech takes priority over the running task.
+                console.error("[voice] barge-in during task");
+                sendVoiceEvent("interrupting");
+                void stopActive("Interrupted by voice");
+            }
+            else {
+                sendVoiceEvent("speech");
+            }
+        },
+        onUtterance: (wav, early) => {
+            void handleUtterance(wav, early);
+        },
+        onClipping: (ratio) => {
+            // Never change the user's microphone volume automatically. Just report.
+            console.error("[voice] input clipping", ratio.toFixed(2));
+        },
+        onFatal: (err) => {
+            console.error("[voice] listener fatal:", err.message);
+            if (voiceListener === listener)
+                voiceListener = null;
+            if (voicePaused || quitting)
+                return;
+            sendVoiceEvent("error", { message: err.message });
+            setState("error", err.message);
+            voiceRestartTimer = setTimeout(() => {
+                voiceRestartTimer = null;
+                if (!voicePaused && !voiceListener)
+                    startListening();
+            }, 2500);
+            voiceRestartTimer.unref?.();
+        },
+    });
+    voiceListener = listener;
+    listener.start();
+    if (voiceListener === listener)
+        announceListening();
+}
+function pauseListening() {
+    voicePaused = true;
+    if (voiceRestartTimer) {
+        clearTimeout(voiceRestartTimer);
+        voiceRestartTimer = null;
+    }
+    voiceAbort?.abort();
+    const listener = voiceListener;
+    voiceListener = null;
+    listener?.stop();
+    sendOverlay({ type: "status", state: "idle" });
+    sendVoiceEvent("idle");
+    setState("idle", "Voice paused");
+}
+function resumeListening() {
+    if (!cfg.voiceConfigured) {
+        const message = "Voice input needs local Whisper, DEEPSEEK_API_KEY, or NVIDIA_API_KEY for speech-to-text.";
+        setState("error", message);
+        sendBar({ type: "voice", state: "error", message });
+        return;
+    }
+    voicePaused = false;
+    startListening();
+}
+async function toggleVoice() {
+    if (liveBackend || liveStarting) {
+        liveResumeAfterTask = false;
+        if (liveRestartTimer) {
+            clearTimeout(liveRestartTimer);
+            liveRestartTimer = null;
+        }
+        voicePaused = true;
+        cleanupLive();
+        sendOverlay({ type: "status", state: "idle" });
+        sendVoiceEvent("idle");
+        setState("idle", "Voice paused");
+        return;
+    }
+    if (cfg.liveConfigured && voicePaused) {
+        const listener = voiceListener;
+        voiceListener = null;
+        listener?.stop();
+        voicePaused = false;
+        void startLiveSession();
+        return;
+    }
+    if (!cfg.voiceConfigured) {
+        resumeListening();
+        return;
+    }
+    if (running) {
+        sendVoiceEvent("interrupting");
+        await stopActive("Interrupted by voice");
+        for (let i = 0; i < 60 && running; i += 1)
+            await new Promise((r) => setTimeout(r, 100));
+        if (voicePaused)
+            resumeListening();
+        else if (!voiceListener)
+            startListening();
+        else
+            announceListening();
+        return;
+    }
+    if (!voicePaused && (voiceListener || voiceTranscribing)) {
+        pauseListening();
+        return;
+    }
+    resumeListening();
+}
+// ---------------------------------------------------------------------------
+// Realtime live session (continuous audio + changed screen frames)
+// ---------------------------------------------------------------------------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const LIVE_TOOLS = [
+    {
+        name: "act",
+        description: "Run desktop command lines in order. Lines: click x y or click box x1 y1 x2 y2 (clicks the exact center of the box), click @\"Control name\" (resolves and re-verifies through Linux accessibility at dispatch time; optional window=<token> control=<token> pins the exact control from find/show_numbers), double @\"name\", rightclick @\"name\", double x y, rightclick x y, drag x1 y1 x2 y2, scroll x y dx dy, type \"text\", press key+key, wait ms. Coordinates are 0-1000 over the full screen. Everything must be done visibly on screen with the cursor and keyboard; there is no background launch.",
+        parameters: {
+            type: "object",
+            properties: {
+                lines: { type: "array", items: { type: "string" }, description: "One command per item, in order." },
+            },
+            required: ["lines"],
+        },
+    },
+    {
+        name: "say",
+        description: "Show a short message to the user on the control bar.",
+        parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    },
+    {
+        name: "apps",
+        description: "List installed applications matching an optional query, with exact names, desktop ids and a running flag. Use this when an app name is ambiguous or to check whether an app is already open before launching it.",
+        parameters: { type: "object", properties: { query: { type: "string" } } },
+    },
+    {
+        name: "show_numbers",
+        description: "Number the clickable controls in the frontmost window's application (badges appear for a few seconds) and return each number with its role, name, click box in the 0-1000 grid, and window/control tokens. Use it when you need to pick a control but are unsure of its exact position.",
+        parameters: { type: "object", properties: {} },
+    },
+    {
+        name: "find",
+        description: "Find a visible control by name in the active window through the Linux accessibility tree; returns its screen position, click box in the 0-1000 grid, and window/control tokens. Falls back to local OCR (tesseract, if installed) on the live frame when no accessible control matches. Use it before clicking buttons, fields, menu items or tabs in native apps and dialogs.",
+        parameters: { type: "object", properties: { target: { type: "string", description: "Control name or description." } }, required: ["target"] },
+    },
+    {
+        name: "check",
+        description: "Verify the result of the last action with facts instead of guessing. Waits up to 600 ms for a fresh frame, compares it with the frame before the last action, and returns JSON {changed, sinceActionMs, controls} where controls are up to 12 visible accessible clickable controls. Pass an optional question such as did the click change the screen. Call this before claiming a mutating task is done.",
+        parameters: {
+            type: "object",
+            properties: {
+                question: { type: "string", description: "Optional check question, for example: is the window open?" },
+            },
+        },
+    },
+    {
+        name: "task",
+        description: "Delegate long multi-step jobs to the background planner model (DeepSeek) while you keep talking. op: delegate (start with text), status, stop. You get a note when it ends.",
+        parameters: {
+            type: "object",
+            properties: {
+                op: { type: "string", enum: ["delegate", "status", "stop"] },
+                text: { type: "string", description: "Task for delegate." },
+            },
+            required: ["op"],
+        },
+    },
+];
+const LIVE_PROMPT = `You are Opendive, a fast voice-and-screen desktop agent on Linux. You hear the user live and see the screen as a video feed (~1 FPS; the newest frame is current).
+
+Act immediately with act as soon as the request is clear, even mid-sentence. Never narrate before acting. Keep all spoken responses to a few words.
+
+Tools:
+- act(lines): Runs ordered commands on a 0-1000 screen grid (origin top-left):
+  click x y | click box x1 y1 x2 y2 | click @"Control name" | double @"Control name" | rightclick @"Control name"
+  click @"Control name" window=<token> control=<token>  (pins the exact control from find/show_numbers)
+  double x y | rightclick x y | move x y
+  drag x1 y1 x2 y2 | scroll x y dx dy (dx positive scrolls right, dy positive scrolls down; units are wheel ticks: 3 to 5 = a little, 10 to 20 = about a page) | scroll down 5
+  type "text" | press KEY+KEY | wait 500
+  Target syntax (@) reads the frontmost window through Linux accessibility and re-verifies the exact control at dispatch time; if it vanished or changed, re-inspect the fresh frame and use show_numbers or find.
+- apps(query): Lists installed apps with exact names, ids, and running status.
+- show_numbers(): Badges clickable accessible controls in the frontmost window and returns them with click boxes and window/control tokens. Use it when several controls are visible and you want to pick the right one without guessing pixels; click the returned box for that number or use its tokens with click @"Name" window=... control=...
+- find(target): Finds a named control in the active window through Linux accessibility (native windows, dialogs, buttons, fields). Returns its click box in the 0-1000 grid plus window/control tokens; click the box center. When no accessible control matches it may fall back to OCR text boxes on the live frame (not AX-verified). Apps that do not expose accessibility (some browsers) return no match, then use click box on the visible frame.
+- check(question?): Verifies the last action with facts. Returns JSON {changed, sinceActionMs, controls} using the newest frame (waiting up to 600 ms) compared with the frame before the last action, plus up to 12 visible clickable controls. Call check before saying or finishing a mutating task, and only claim success when changed is true or the fresh frame and controls confirm it.
+- task(op, text): Delegates long multi-step work across screens to the background planner (op=delegate | status | stop). Keep quick actions on act. While a task runs, do not touch the screen unless the user interrupts—if they cancel or redirect, call task(op="stop") immediately.
+- say(text): Speaks a brief confirmation when finished.
+
+Targeting & Execution:
+- Cursor only: every action happens through the visible UI with the cursor and keyboard. Never open or launch apps or URLs in the background.
+- Opening a URL: click the browser address bar (or the + button for a new tab), select the existing text (ctrl+a), type the URL, and press Return.
+- Launching an app that is not running: click its icon in the dock, or open the OS app launcher (Activities or the app grid), type the app name, and press Return. If the app is already running, click its window or dock icon instead of launching another copy.
+- Scrolling: put the pointer over the scrollable content first (scroll x y ... moves there), then scroll with scroll x y 0 dy or the short form scroll down 5 / scroll up 5. Use small tick values, never hundreds. If the page did not move, move the pointer over the content area or check whether you are already at the top or bottom.
+- Aim at centers: Estimate a control's full bounding box (left, top, right, bottom) and use click box x1 y1 x2 y2 for buttons, icons, tabs, cards, rows, and avatars. Never click corners, borders, text labels, or card kebab menus by accident. When find(target) returns a match, use its exact box.
+- Ignore the Opendive control bar at the top center and the lime Opendive cursor overlay; the overlay shows where you act, it is not part of the app UI, so read controls by the app content beneath it.
+- Prefer visible UI controls over shortcuts (click + for a new tab; click the address bar or an input box before typing). Use press only for text editing (ctrl+a, BackSpace), submission/dismissal (Return, Escape), or the OS app launcher when an app is not running.
+- Before typing into a populated field (like a URL or search bar), select all (ctrl+a) or clear it first so text does not concatenate.
+- After any action that changes the screen, end with a short wait and stop the turn so you can inspect the next frame before continuing.
+
+Window & State Discipline:
+- Inspect the current frame first. If the target view or dialog is already open, continue in it instead of reloading or reopening.
+- Clicks only hit the foreground window. If the target window is covered, bring it to front first and verify on the next frame.
+- Reuse running apps: If an app is already open (visible window, dock icon, or apps() reports running: true), focus it via its window or dock icon instead of launching another copy.
+- If multiple installed apps match a request, ask the user which one they mean instead of guessing.
+
+Error Recovery & Voice Rules:
+- Never repeat the exact same action on an unchanged screen. If a click or shortcut had no visible effect, inspect the new frame and re-aim or try a different control.
+- If the user speaks or corrects you mid-action, stop immediately and follow the new instruction.
+- Only respond to requests addressed to you; ignore background speech, TV/video audio, and music.
+- Never invent success. On any mutating task, call check before claiming done or saying it worked, and verify the fresh frame and facts first. Report a short result with say only after verifying the outcome.`;
+function liveModelName() {
+    return cfg.liveProvider === "gemini"
+        ? cfg.geminiLiveModel
+        : cfg.liveProvider === "openai"
+            ? cfg.openaiRealtimeModel
+            : cfg.liveProvider === "openrouter"
+                ? cfg.openrouterLiveModel
+                : "";
+}
+function liveApiKey() {
+    return cfg.liveProvider === "gemini"
+        ? cfg.geminiApiKey
+        : cfg.liveProvider === "openai"
+            ? cfg.openaiApiKey
+            : cfg.liveProvider === "openrouter"
+                ? cfg.openrouterApiKey
+                : "";
+}
+function pointOnBar(nx, ny) {
+    if (!bar || bar.isDestroyed())
+        return false;
+    let x;
+    let y;
+    if (livePortal) {
+        const sw = livePortal.stream.width || cfg.captureWidth;
+        const sh = livePortal.stream.height || cfg.captureHeight;
+        x = (nx / 1000) * sw;
+        y = (ny / 1000) * sh;
+    }
+    else {
+        const display = electron_1.screen.getPrimaryDisplay();
+        const b = display.bounds;
+        x = b.x + (nx / 1000) * b.width;
+        y = b.y + (ny / 1000) * b.height;
+    }
+    const b = bar.getBounds();
+    return x >= b.x - 8 && x <= b.x + b.width + 8 && y >= b.y - 8 && y <= b.y + b.height + 8;
+}
+async function waitForFreshFrame(before, backend, timeoutMs = 1200) {
+    const deadline = Date.now() + timeoutMs;
+    let latest = liveBus?.latest()?.jpeg;
+    if (!before && latest)
+        return latest;
+    while (Date.now() < deadline && liveBackend === backend) {
+        latest = liveBus?.latest()?.jpeg;
+        if (latest && (!before || !latest.equals(before)))
+            return latest;
+        await sleep(60);
+    }
+    return latest;
+}
+async function abortableLiveWait(ms, signal) {
+    if (signal.aborted)
+        return;
+    await new Promise((resolve) => {
+        const t = setTimeout(done, ms);
+        function done() {
+            clearTimeout(t);
+            signal.removeEventListener("abort", done);
+            resolve();
+        }
+        signal.addEventListener("abort", done, { once: true });
+    });
+}
+async function executeLiveLines(lines, signal, taskContext = "") {
+    const executor = liveExecutor;
+    if (!executor)
+        return "No screen-control session is open.";
+    const { commands, rejected } = (0, liveCommands_1.parseLiveLines)(lines);
+    const notes = [];
+    const liveRecords = [];
+    let expectedPointer = null;
+    if (rejected.length)
+        notes.push(`Rejected lines: ${rejected.join(" | ")}`);
+    // Portal key input goes to the focused window. If the control bar has
+    // focus (the user clicked its prompt), hand focus back before acting so
+    // keys land on the app that is actually on screen.
+    if (bar && !bar.isDestroyed() && bar.isFocused()) {
+        setBarFocusable(false);
+        await abortableLiveWait(40, signal);
+    }
+    for (const cmd of commands) {
+        if (signal.aborted || liveBackend === null) {
+            notes.push("Stopped by user or session ended.");
+            break;
+        }
+        if (cmd.kind === "say") {
+            if (cmd.text)
+                sendBar({ type: "done", summary: cmd.text });
+            notes.push(`say: ${cmd.text}`);
+            continue;
+        }
+        if (cmd.kind === "note") {
+            notes.push(cmd.text);
+            continue;
+        }
+        if (cmd.kind === "done") {
+            sendBar({ type: "done", summary: cmd.summary });
+            notes.push(`done: ${cmd.summary}`);
+            break;
+        }
+        if (cmd.kind === "wait") {
+            await abortableLiveWait(cmd.ms, signal);
+            continue;
+        }
+        let action = cmd.action;
+        // click @"target" / double @"target" / rightclick @"target": resolve and
+        // re-verify through a fresh --matches query at dispatch time so coordinates
+        // are never stale and a vanished/changed control is rejected.
+        if (action.target &&
+            action.x == null &&
+            action.y == null &&
+            (action.type === "click" || action.type === "double_click" || action.type === "right_click")) {
+            const target = action.target.trim();
+            const resolved = await resolveAtspiTarget(action, target, signal);
+            if (!resolved.ok) {
+                const why = resolved.error || "no accessible control matched";
+                notes.push(`${cmd.raw}: failed ${why}. Fresh frame attached; re-inspect and use show_numbers or find, or click box x1 y1 x2 y2 on the visible frame.`);
+                liveRecords.push({
+                    action,
+                    ok: false,
+                    error: why,
+                    startedAt: Date.now(),
+                    finishedAt: Date.now(),
+                });
+                continue;
+            }
+            action = {
+                ...action,
+                x: Math.max(0, Math.min(1000, resolved.click_x ?? 0)),
+                y: Math.max(0, Math.min(1000, resolved.click_y ?? 0)),
+                window: resolved.window,
+                control: resolved.control,
+            };
+        }
+        // On Windows and macOS, restore focus to the previous app before input and
+        // pause if the user moves the pointer away while a batch is running.
+        if ((process.platform === "win32" || process.platform === "darwin") && bar && !bar.isDestroyed() && bar.isFocused()) {
+            bar.blur();
+            await abortableLiveWait(40, signal);
+        }
+        if ((process.platform === "win32" || process.platform === "darwin") && expectedPointer) {
+            const cur = electron_1.screen.getCursorScreenPoint();
+            if (Math.hypot(cur.x - expectedPointer.x, cur.y - expectedPointer.y) > 36) {
+                notes.push("Paused: the user moved the pointer. Check the fresh screen before continuing.");
+                break;
+            }
+        }
+        if (cfg.confirm) {
+            const risky = (0, policy_1.requiresConfirmation)(action, taskContext, liveRecords);
+            let question = risky ? (0, policy_1.confirmationQuestion)(action, taskContext, liveRecords) : "";
+            // Unlabelled coordinate clicks get a quick review preview when the
+            // context is risky or the point is not near any accessible control.
+            // Fetch a fresh active-window list (bypassing the find/list cache) so a
+            // recent window switch cannot leave stale review boxes. Benign clicks
+            // near AX controls stay frictionless.
+            if (!risky && (0, targeting_1.isRawCoordinateClick)(action)) {
+                const boxes = atspiToGrid(await atspiList(48, true, signal)).slice(0, 48);
+                const review = (0, targeting_1.decideActionReview)(action, taskContext, liveRecords, boxes);
+                if (review.review)
+                    question = review.question;
+            }
+            if (question) {
+                setState("waiting_for_user", "Approve this action in the island");
+                const approved = await requestConfirmation(question, signal);
+                setState(liveReady ? "listening" : "working");
+                if (!approved) {
+                    notes.push(`Denied by user: ${cmd.raw}`);
+                    liveRecords.push({ action, ok: false, error: "denied by user", startedAt: Date.now(), finishedAt: Date.now() });
+                    continue;
+                }
+            }
+        }
+        const pointerX = action.x ?? action.from_x;
+        const pointerY = action.y ?? action.from_y;
+        if (pointerX != null &&
+            pointerY != null &&
+            (action.type === "move" ||
+                action.type === "click" ||
+                action.type === "double_click" ||
+                action.type === "right_click" ||
+                action.type === "drag" ||
+                action.type === "scroll")) {
+            sendOverlay({
+                type: "agent-pointer",
+                x: pointerX,
+                y: pointerY,
+                click: action.type !== "move" && action.type !== "drag",
+            });
+        }
+        if ((action.type === "click" || action.type === "double_click" || action.type === "right_click") &&
+            action.x != null &&
+            action.y != null &&
+            pointOnBar(action.x, action.y)) {
+            notes.push(`Skipped ${cmd.raw}: that point is on the Opendive control bar. Choose another target.`);
+            continue;
+        }
+        const started = Date.now();
+        let res;
+        try {
+            switch (action.type) {
+                case "move":
+                    res = await executor.move(action.x ?? 0, action.y ?? 0, signal);
+                    break;
+                case "click":
+                    res = await executor.click(action.x ?? 0, action.y ?? 0, action.button ?? "left", 1, signal);
+                    break;
+                case "double_click":
+                    res = await executor.click(action.x ?? 0, action.y ?? 0, "left", 2, signal);
+                    break;
+                case "right_click":
+                    res = await executor.click(action.x ?? 0, action.y ?? 0, "right", 1, signal);
+                    break;
+                case "drag":
+                    res = await executor.drag(action.from_x ?? 0, action.from_y ?? 0, action.to_x ?? 0, action.to_y ?? 0, signal);
+                    break;
+                case "scroll":
+                    res = await executor.scroll(action.x, action.y, action.dx ?? 0, action.dy ?? 0, signal);
+                    break;
+                case "type":
+                    res = await executor.type(action.text ?? "", signal);
+                    break;
+                case "key":
+                    res = await executor.key(action.keys ?? [], signal);
+                    break;
+                case "launch":
+                    // Background spawning is disabled for live voice/screen control:
+                    // the user wants every action visible through the cursor.
+                    res = {
+                        ok: false,
+                        error: "background launch is disabled. Open things visibly with the cursor instead: click the browser address bar or + button, or the dock/launcher icon, type, and press Return.",
+                    };
+                    break;
+                default:
+                    res = { ok: false, error: `unsupported action ${action.type}` };
+            }
+        }
+        catch (err) {
+            res = { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+        if (action.type === "drag" && action.to_x != null && action.to_y != null) {
+            sendOverlay({ type: "agent-pointer", x: action.to_x, y: action.to_y, click: false });
+        }
+        sendBar({ type: "exec", step: 0, action, ok: res.ok, error: res.error, execMs: Date.now() - started });
+        liveRecords.push({ action, ok: res.ok, error: res.error, startedAt: started, finishedAt: Date.now() });
+        if (pointerX != null && pointerY != null) {
+            const display = electron_1.screen.getPrimaryDisplay();
+            const b = display.bounds;
+            expectedPointer = { x: b.x + (pointerX / 1000) * b.width, y: b.y + (pointerY / 1000) * b.height };
+        }
+        let note = res.ok ? `${cmd.raw}: ok` : `${cmd.raw}: failed ${res.error || "error"}`;
+        if (res.ok && action.type === "launch") {
+            note += " (launching; the window may still be opening, look at the next frame before clicking)";
+        }
+        notes.push(note);
+        // Pointer actions need a beat for the UI to settle; keyboard input can
+        // chain immediately (click, type, press Return).
+        const keyboardLike = action.type === "type" || action.type === "key" || action.type === "launch";
+        await abortableLiveWait(keyboardLike ? 20 : 60, signal);
+    }
+    return notes.join("; ") || "Executed";
+}
+function liveCallCacheKey(name, id) {
+    return `${name}:${id}`;
+}
+function storeAnsweredCall(key, entry) {
+    liveAnsweredCalls.set(key, entry);
+    if (liveAnsweredCalls.size > 64) {
+        const oldest = liveAnsweredCalls.keys().next().value;
+        if (oldest !== undefined)
+            liveAnsweredCalls.delete(oldest);
+    }
+}
+/** Freefall-style acting-turn lock: one live action or delegate owns input. */
+function tryAcquireLiveAct(owner) {
+    if (liveActLockOwner)
+        return null;
+    const token = Symbol(owner);
+    liveActLockOwner = token;
+    let released = false;
+    return () => {
+        if (released)
+            return;
+        released = true;
+        if (liveActLockOwner === token)
+            liveActLockOwner = null;
+    };
+}
+function deliverLiveNote(text) {
+    const backend = liveBackend;
+    if (backend && liveReady) {
+        try {
+            backend.sendText(text);
+            return;
+        }
+        catch {
+            /* fall through to the queue */
+        }
+    }
+    livePendingNotes.push(text);
+    if (livePendingNotes.length > 8)
+        livePendingNotes.shift();
+}
+function flushLiveNotes(backend) {
+    while (livePendingNotes.length) {
+        const text = livePendingNotes.shift();
+        if (!text)
+            continue;
+        try {
+            backend.sendText(text);
+        }
+        catch {
+            livePendingNotes.unshift(text);
+            break;
+        }
+    }
+}
+function stopLiveLocalLane() {
+    liveLocalToken = null;
+    if (liveLocalRestartTimer) {
+        clearTimeout(liveLocalRestartTimer);
+        liveLocalRestartTimer = null;
+    }
+    const listener = liveLocalListener;
+    liveLocalListener = null;
+    try {
+        listener?.stop();
+    }
+    catch {
+        /* ignore */
+    }
+    liveLocalRecent = [];
+}
+function startLiveLocalLane() {
+    if (liveLocalListener || quitting || voicePaused)
+        return;
+    // The local lane depends on local Whisper. Network-only ASR skips it so no
+    // extra capture process runs without a local recognizer.
+    const whisper = makeEarlyWhisperTranscriber();
+    if (!whisper)
+        return;
+    if (liveLocalRestartTimer) {
+        clearTimeout(liveLocalRestartTimer);
+        liveLocalRestartTimer = null;
+    }
+    const token = {};
+    liveLocalToken = token;
+    const listener = new voice_1.ContinuousVoiceListener({
+        input: cfg.voiceInput,
+        maxMs: cfg.voiceMaxMs,
+        silenceMs: cfg.voiceSilenceMs,
+        startTimeoutMs: cfg.voiceStartTimeoutMs,
+        earlyTranscribe: whisper.early,
+        onUtterance: (wav, early) => {
+            void handleLiveLocalUtterance(token, wav, early, whisper.transcriber);
+        },
+        onClipping: (ratio) => {
+            console.error("[live] local lane input clipping", ratio.toFixed(2));
+        },
+        onFatal: (err) => {
+            console.error("[live] local command lane fatal:", err.message);
+            if (liveLocalToken !== token)
+                return;
+            liveLocalToken = null;
+            liveLocalListener = null;
+            if (quitting || voicePaused || !liveExecutor || !liveAbort || liveAbort.signal.aborted)
+                return;
+            if (liveLocalRestartTimer)
+                clearTimeout(liveLocalRestartTimer);
+            liveLocalRestartTimer = setTimeout(() => {
+                liveLocalRestartTimer = null;
+                if (!quitting && !voicePaused && liveExecutor && liveAbort && !liveAbort.signal.aborted) {
+                    startLiveLocalLane();
+                }
+            }, 2500);
+            liveLocalRestartTimer.unref?.();
+        },
+    });
+    liveLocalListener = listener;
+    listener.start();
+    console.error("[live] local command lane listening on", cfg.voiceInput);
+}
+async function handleLiveLocalUtterance(token, wav, early, transcriber) {
+    if (liveLocalToken !== token)
+        return;
+    const started = Date.now();
+    const transcript = await (0, localLane_1.resolveLiveLocalTranscript)(early, (signal) => transcriber.transcribe(wav, { signal }), liveAbort?.signal);
+    if (liveLocalToken !== token || !transcript.text)
+        return;
+    const command = (0, localLane_1.parseLiveLocalCommand)(transcript.text);
+    if (!command)
+        return;
+    await executeLocalLiveCommand(token, command, transcript.source, Date.now() - started);
+}
+async function executeLocalLiveCommand(token, command, transcriptSource, transcriptMs) {
+    if (liveLocalToken !== token)
+        return;
+    const started = Date.now();
+    if (command.kind === "stop") {
+        liveActionAbort?.abort();
+        liveDelegateAbort?.abort();
+        try {
+            liveDelegateSession?.stop();
+        }
+        catch {
+            /* ignore */
+        }
+        sendBar({ type: "done", summary: "Stopped." });
+        rememberLive("action", `${command.phrase} -> stopped locally`);
+        deliverLiveNote((0, localLane_1.localCommandNote)(command));
+        console.error(`[live] local command stop in ${Date.now() - started}ms (transcript ${transcriptMs}ms, ${transcriptSource})`);
+        return;
+    }
+    const executor = liveExecutor;
+    if (!executor)
+        return;
+    let release = tryAcquireLiveAct(`local:${command.kind}`);
+    if (!release) {
+        liveActionAbort?.abort();
+        const deadline = Date.now() + 300;
+        while (!release && Date.now() < deadline) {
+            await sleep(20);
+            if (liveLocalToken !== token)
+                return;
+            release = tryAcquireLiveAct(`local:${command.kind}`);
+        }
+    }
+    const recordAt = Date.now();
+    // Record before awaiting the executor so a fast model duplicate is suppressed
+    // while the local action is still in flight.
+    liveLocalRecent = (0, localLane_1.recordLocalExecution)(liveLocalRecent, command.signature, command.summary, recordAt);
+    let succeeded = false;
+    try {
+        if (liveLocalToken !== token)
+            return;
+        const action = command.action;
+        const signal = liveAbort?.signal;
+        let res;
+        if (action.type === "scroll") {
+            // undefined x/y keeps the pointer where the user left it.
+            res = await executor.scroll(undefined, undefined, action.dx ?? 0, action.dy ?? 0, signal);
+        }
+        else if (action.type === "key") {
+            res = await executor.key(action.keys ?? [], signal);
+        }
+        else {
+            return;
+        }
+        const finished = Date.now();
+        succeeded = res.ok;
+        sendBar({ type: "exec", step: 0, action, ok: res.ok, error: res.error, execMs: finished - started });
+        if (res.ok) {
+            liveLocalRecent = (0, localLane_1.recordLocalExecution)(liveLocalRecent, command.signature, command.summary, finished);
+            liveLastActionAt = finished;
+        }
+        rememberLive("action", `${command.phrase} -> ${res.ok ? "ok locally" : `failed ${res.error || "error"}`}`.slice(0, 600));
+        console.error(`[live] local command ${command.kind} ${res.ok ? "ok" : "failed"} in ${finished - started}ms (transcript ${transcriptMs}ms, ${transcriptSource})`);
+        deliverLiveNote((0, localLane_1.localCommandNote)(command));
+    }
+    catch (err) {
+        console.error("[live] local command failed:", err instanceof Error ? err.message : String(err));
+        deliverLiveNote(`Local command failed: ${command.summary} Do not assume it ran.`);
+    }
+    finally {
+        if (!succeeded) {
+            liveLocalRecent = liveLocalRecent.filter((r) => !(r.at === recordAt && r.signature === command.signature));
+        }
+        release?.();
+    }
+}
+async function handleLiveCalls(backend, calls) {
+    console.error("[live] tool calls:", JSON.stringify(calls));
+    for (const call of calls) {
+        const cacheKey = liveCallCacheKey(call.name, call.id);
+        // A reconnect can deliver the same call again: answer it from cache
+        // instead of clicking or typing a second time. If the first copy is still
+        // running, do nothing: it answers when it finishes.
+        const cached = liveAnsweredCalls.get(cacheKey);
+        if (cached) {
+            console.error("[live] repeated call answered from cache:", call.name, call.id);
+            liveLastToolResultAt = Date.now();
+            if (liveBackend === backend) {
+                backend.sendToolResult(call.id, call.name, cached.output, cached.frame ?? liveBus?.latest()?.jpeg);
+            }
+            continue;
+        }
+        if (liveInFlightCalls.has(cacheKey)) {
+            console.error("[live] duplicate in-flight call ignored:", call.name, call.id);
+            continue;
+        }
+        liveInFlightCalls.add(cacheKey);
+        const callStarted = Date.now();
+        if (liveSpeechEndedAt) {
+            console.error(`[live] latency speech->call ${callStarted - liveSpeechEndedAt}ms (${call.name})`);
+            liveSpeechEndedAt = 0;
+        }
+        let answered = false;
+        let releaseLock = null;
+        try {
+            // OpenRouter's realtime tool is named "desktop"; treat it as act.
+            const handlerName = call.name === "desktop" ? "act" : call.name;
+            let output = "";
+            let freshFrame;
+            if (handlerName === "act") {
+                const lines = call.args.lines;
+                const parsed = (0, liveCommands_1.parseLiveLines)(lines);
+                const lineText = parsed.commands.map((c) => c.raw).join(" ; ");
+                const actionCommands = parsed.commands.filter((c) => c.kind === "action");
+                const actionTypes = actionCommands.map((c) => c.action.type);
+                const launchesWindow = actionTypes.includes("launch");
+                const looksLikePointerAction = actionTypes.some((t) => ["click", "double_click", "right_click", "drag", "move", "scroll", "type", "key", "launch"].includes(t));
+                const hasCommands = parsed.commands.length > 0;
+                const hasWork = parsed.commands.some((c) => c.kind === "action" || c.kind === "wait");
+                const localDuplicate = (0, localLane_1.findDuplicateLocalExecution)(actionCommands.map((c) => (0, localLane_1.localActionSignature)(c.action)), liveLocalRecent, Date.now());
+                if (liveDelegateRunning) {
+                    output = `Busy: the background planner is working on "${liveDelegateTask.slice(0, 120)}". Wait for its note, or call task op=stop first. You can still talk to the user.`;
+                    freshFrame = liveBus?.latest()?.jpeg;
+                }
+                else if (!hasCommands) {
+                    output = parsed.rejected.length ? `Rejected lines: ${parsed.rejected.join(" | ")}` : "No executable lines.";
+                    freshFrame = liveBus?.latest()?.jpeg;
+                }
+                else if (localDuplicate) {
+                    output = `Already handled locally: ${localDuplicate.summary} Do not repeat this action.`;
+                    freshFrame = liveBus?.latest()?.jpeg;
+                    console.error("[live] duplicate act suppressed after local command:", lineText.slice(0, 120));
+                }
+                else {
+                    releaseLock = tryAcquireLiveAct(`call:${cacheKey}`);
+                    if (!releaseLock) {
+                        output = "Busy: another action is still running. Wait for its result or the next frame before acting again.";
+                        freshFrame = liveBus?.latest()?.jpeg;
+                    }
+                    else {
+                        console.error("[live] act lines:", JSON.stringify(lines));
+                        if (livePendingUser) {
+                            rememberLive("user", livePendingUser);
+                            livePendingUser = "";
+                        }
+                        const latestJpeg = liveBus?.latest()?.jpeg;
+                        const latestThumb = latestJpeg ? grayThumb(latestJpeg) : null;
+                        // Repeat guard: only skip the third identical batch when the
+                        // screen has not changed since the previous run (Freefall rule).
+                        const batchKey = JSON.stringify(parsed.commands.map((c) => c.raw));
+                        if (hasWork && batchKey === liveLastActKey && !thumbChanged(liveLastActThumb, latestThumb))
+                            liveActRepeats += 1;
+                        else {
+                            liveLastActKey = hasWork ? batchKey : "";
+                            liveActRepeats = 1;
+                            liveLastActThumb = latestThumb;
+                        }
+                        // Stale-target check: reject a pointer action if the target patch
+                        // of any raw coordinate action in the batch changed between the
+                        // frame the model actually saw and the current frame right before
+                        // dispatch. AX-token clicks are verified separately at dispatch.
+                        const pointers = actionCommands
+                            .filter((c) => c.action.type !== "launch" && c.action.type !== "scroll" && (c.action.x != null || c.action.from_x != null))
+                            .map((c) => ({
+                            x: c.action.x ?? c.action.from_x ?? 500,
+                            y: c.action.y ?? c.action.from_y ?? 500,
+                        }));
+                        const staleCheck = (0, targeting_1.checkPointerTargetsStale)(liveModelFrameThumb, latestThumb, pointers);
+                        const stale = staleCheck.stale;
+                        if (stale) {
+                            freshFrame = latestJpeg;
+                            if (latestThumb)
+                                liveModelFrameThumb = latestThumb;
+                            output =
+                                "Stale frame: the screen changed at the target since the last frame you saw (the control may have moved or disappeared). Look at the fresh frame and re-plan before acting.";
+                            console.error("[live] stale target rejected:", lineText.slice(0, 120));
+                        }
+                        else if (liveActRepeats >= 3) {
+                            // Do not loop the same sequence on an unchanged screen; ask for a new view.
+                            output =
+                                "Duplicate batch skipped: this exact sequence already ran and the screen has not changed. Inspect the current screen and use a different approach, or ask the user.";
+                            freshFrame = await waitForFreshFrame(undefined, backend, 500);
+                            console.error("[live] duplicate act skipped:", batchKey);
+                        }
+                        else {
+                            const frameBefore = liveBus?.latest()?.jpeg;
+                            const ac = new AbortController();
+                            liveActionAbort = ac;
+                            liveActiveCallId = call.id;
+                            const taskContext = livePendingUser || "";
+                            try {
+                                if (hasWork) {
+                                    liveLastActionBeforeJpeg = frameBefore ?? null;
+                                    liveLastActionBeforeThumb = frameBefore ? grayThumb(frameBefore) : null;
+                                }
+                                output = await executeLiveLines(lines, ac.signal, taskContext);
+                                if (!ac.signal.aborted && hasWork) {
+                                    // A window launch needs longer to paint than a click or a
+                                    // key. Wait for a real pixel change and let it settle, then
+                                    // attach the newest frame so the model never aims at
+                                    // coordinates from the previous layout.
+                                    const { frame: frameAfter, changed: screenChanged } = await waitForSettledFrame(frameBefore, backend, launchesWindow
+                                        ? { minMs: 150, settleMs: 320, timeoutMs: 2800 }
+                                        : { minMs: 100, settleMs: 160, timeoutMs: 600 }, ac.signal);
+                                    freshFrame = frameAfter;
+                                    liveLastActionAt = Date.now();
+                                    const afterJpeg = liveBus?.latest()?.jpeg;
+                                    liveLastActThumb = afterJpeg ? grayThumb(afterJpeg) : null;
+                                    if (ac.signal.aborted)
+                                        output += " (interrupted)";
+                                    else if (looksLikePointerAction && !screenChanged) {
+                                        const scrollOnly = actionTypes.every((t) => t === "scroll");
+                                        output += scrollOnly
+                                            ? " Note: the page did not visibly move. Move the pointer over the scrollable content with scroll x y 0 dy, or check whether the page is already at the top or bottom."
+                                            : " Note: no visible change yet. If the screen is still loading, wait for the next frame. Otherwise the click likely hit an edge or missed: locate the target on the fresh frame and retry at its center with click box x1 y1 x2 y2.";
+                                    }
+                                }
+                                else {
+                                    freshFrame = liveBus?.latest()?.jpeg;
+                                    if (ac.signal.aborted)
+                                        output += " (interrupted)";
+                                }
+                            }
+                            finally {
+                                if (liveActionAbort === ac)
+                                    liveActionAbort = null;
+                                if (liveActiveCallId === call.id)
+                                    liveActiveCallId = null;
+                            }
+                            rememberLive("action", `${lineText} -> ${output}`.slice(0, 600));
+                            console.error("[live] act result:", output);
+                            // Carry a short recent-context reminder in every tool result so
+                            // the model does not forget an already-open chat across many turns.
+                            output +=
+                                "\n\nRecent context:\n" +
+                                    liveHistory
+                                        .slice(-8)
+                                        .map((h) => `${h.role === "user" ? "User" : h.role === "agent" ? "Assistant" : "Action"}: ${h.text}`)
+                                        .join("\n");
+                        }
+                    }
+                }
+            }
+            else if (handlerName === "show_numbers") {
+                const items = atspiToGrid(await atspiList(48)).slice(0, 48);
+                if (!items.length) {
+                    output = "No accessible controls found in the active window. Use click box on the visible frame instead.";
+                }
+                else {
+                    sendOverlay({ type: "numbers", items: items.map((it) => ({ n: it.n, x: it.click_x, y: it.click_y })) });
+                    output =
+                        JSON.stringify(items) +
+                            "\nNumbered badges are shown on screen for a few seconds. Click the box for the number you want with click box x1 y1 x2 y2, or use click @\"Name\" window=<window> control=<control>.";
+                }
+            }
+            else if (handlerName === "find") {
+                const target = String(call.args.target || call.args.query || "").trim();
+                if (!target) {
+                    output = "find needs a target description.";
+                }
+                else {
+                    const matches = atspiToGrid(await atspiFind(target, false, liveAbort?.signal)).slice(0, 6);
+                    if (matches.length) {
+                        output =
+                            JSON.stringify(matches) +
+                                "\nClick the box with click box x1 y1 x2 y2 (or click_x click_y), or re-verify with click @\"Name\" window=<window> control=<control> after confirming on the current frame.";
+                    }
+                    else {
+                        const ocr = await ocrFindOnLiveFrame(target, liveAbort?.signal);
+                        if (!ocr.available) {
+                            output = `No accessible control matched in the active window. OCR fallback unavailable (tesseract not installed): ${ocr.error || "tesseract not found on PATH"}. Use click box on the visible frame instead.`;
+                        }
+                        else if (ocr.hits.length) {
+                            output =
+                                JSON.stringify(ocr.hits) +
+                                    "\nOCR match from the current live frame (not AX-verified). Click the box with click box x1 y1 x2 y2 after confirming on the current frame.";
+                        }
+                        else {
+                            output = "No accessible control matched in the active window and OCR found no matching text. Use click box on the visible frame instead.";
+                        }
+                    }
+                }
+            }
+            else if (handlerName === "check") {
+                const question = String(call.args.question || "").trim();
+                const bus = liveBus;
+                const current = bus?.latest() ?? null;
+                let frame = current;
+                if (bus) {
+                    const next = await bus.waitForNext(current?.id ?? null, 600).catch(() => null);
+                    frame = bus.latest() ?? next ?? current;
+                }
+                const frameThumb = frame ? grayThumb(frame.jpeg) : null;
+                const reference = liveLastActionBeforeThumb ?? (liveLastActionBeforeJpeg ? grayThumb(liveLastActionBeforeJpeg) : null);
+                let changed = false;
+                let diff = null;
+                if (reference && frameThumb) {
+                    if (reference.width === frameThumb.width && reference.height === frameThumb.height) {
+                        diff = (0, frameDiff_1.diffGray)(reference.data, frameThumb.data, reference.width, reference.height);
+                        changed = diff.changed;
+                    }
+                    else {
+                        changed = true;
+                    }
+                }
+                const controls = atspiToGrid(await atspiList(12, true))
+                    .slice(0, 12)
+                    .map((c) => ({
+                    name: c.name,
+                    role: c.role,
+                    click_x: c.click_x,
+                    click_y: c.click_y,
+                    box: c.box,
+                    window: c.window,
+                    control: c.control,
+                }));
+                const sinceActionMs = liveLastActionAt ? Date.now() - liveLastActionAt : null;
+                const payload = { changed, sinceActionMs, controls };
+                if (diff) {
+                    payload.diff = {
+                        mean: Number(diff.mean.toFixed(3)),
+                        fraction: Number(diff.fraction.toFixed(4)),
+                        box: diff.box,
+                    };
+                }
+                if (question) {
+                    payload.question = question;
+                    if (/did .*(?:change|work|update)|did anything change|anything changed|screen changed/i.test(question)) {
+                        payload.answer = changed ? "yes" : "no";
+                    }
+                }
+                output =
+                    JSON.stringify(payload) +
+                        "\nVerify the claim from these facts and the fresh frame attached. Do not claim success unless changed is true or the visible controls and frame confirm it.";
+                freshFrame = frame?.jpeg ?? liveBus?.latest()?.jpeg;
+            }
+            else if (handlerName === "task") {
+                output = await handleLiveTaskCall(backend, call.id, String(call.args.op || "status"), String(call.args.text || ""));
+            }
+            else if (handlerName === "say") {
+                const text = String(call.args.text || "");
+                if (text) {
+                    sendBar({ type: "done", summary: text });
+                    liveAgentText = "";
+                }
+                output = "Shown";
+            }
+            else if (handlerName === "apps") {
+                const list = (0, injector_1.listInstalledApps)(String(call.args.query || ""));
+                if (!list.length) {
+                    output = "No installed application matched that query.";
+                }
+                else {
+                    const open = list.filter((a) => a.running).map((a) => a.name);
+                    output = JSON.stringify(list.slice(0, 20));
+                    if (open.length) {
+                        output += `\nAlready running: ${open.join(", ")}. Bring an existing window to the front by clicking it or its icon in the dock instead of launching another copy.`;
+                    }
+                }
+            }
+            else {
+                output = `Unknown tool ${call.name}`;
+            }
+            if (liveBackend !== backend)
+                return; // finally caches a cancelled answer
+            if (!freshFrame)
+                freshFrame = liveBus?.latest()?.jpeg;
+            if (freshFrame)
+                liveModelFrameThumb = grayThumb(freshFrame) ?? liveModelFrameThumb;
+            const frameAge = liveBus?.latest() ? Date.now() - liveBus.latest().capturedAt : -1;
+            console.error(`[live] tool result ${call.name} + frame age ${frameAge}ms`);
+            liveLastToolResultAt = Date.now();
+            backend.sendToolResult(call.id, call.name, output, freshFrame);
+            answered = true;
+            storeAnsweredCall(cacheKey, { output, frame: freshFrame });
+            console.error(`[live] latency call->result ${Date.now() - callStarted}ms (${call.name})`);
+        }
+        finally {
+            liveInFlightCalls.delete(cacheKey);
+            releaseLock?.();
+            if (!answered) {
+                // A disconnect or cancellation mid-call: record a terminal answer so
+                // a reconnect replay never runs the same side effect twice.
+                storeAnsweredCall(cacheKey, {
+                    output: "cancelled: the live session changed or the call was interrupted; the action may not have completed. Check the fresh screen before retrying.",
+                });
+            }
+        }
+    }
+    if (liveBackend === backend && liveBus) {
+        const f = liveBus.latest();
+        if (f)
+            sendLiveFrame(backend, f.jpeg);
+    }
+}
+function currentScreenGeometry() {
+    const disp = electron_1.screen.getPrimaryDisplay().bounds;
+    return (0, targeting_1.resolveScreenGeometry)(disp, livePortal?.stream);
+}
+const atspiCache = new Map();
+const ATSPI_CACHE_TTL_MS = 2000;
+const ATSPI_TIMEOUT_MS = 2500;
+const ATSPI_BRIDGE_TIMEOUT_MS = (() => {
+    const raw = Number(process.env.OPENDIVE_ATSPI_TIMEOUT_MS);
+    return Number.isFinite(raw) && raw > 0 ? Math.min(10_000, Math.max(100, Math.round(raw))) : 1500;
+})();
+function atspiScriptPath() {
+    const candidates = electron_1.app.isPackaged
+        ? [path.join(process.resourcesPath, "native", "linux", "atspi_find.py")]
+        : [
+            path.join(cfg.repoRoot, "native", "linux", "atspi_find.py"),
+            path.join(electron_1.app.getAppPath(), "native", "linux", "atspi_find.py"),
+            path.join(process.cwd(), "native", "linux", "atspi_find.py"),
+        ];
+    return candidates.find((file) => fs.existsSync(file)) || null;
+}
+function isWaylandEnv() {
+    return Boolean(process.env.WAYLAND_DISPLAY) || (process.env.XDG_SESSION_TYPE || "").trim().toLowerCase() === "wayland";
+}
+function getAtspiBridge() {
+    const script = atspiScriptPath();
+    if (!script)
+        return null;
+    if (!atspiBridge) {
+        atspiBridge = new atspiBridge_1.AtspiBridge({
+            scriptPath: script,
+            timeoutMs: ATSPI_BRIDGE_TIMEOUT_MS,
+            env: { OPENDIVE_PID: String(process.pid) },
+            onLog: (line) => console.error(line),
+        });
+    }
+    return atspiBridge;
+}
+function shutdownAtspiBridge() {
+    const bridge = atspiBridge;
+    atspiBridge = null;
+    try {
+        bridge?.shutdown();
+    }
+    catch {
+        /* non-fatal during quit */
+    }
+}
+/** One-shot helper fallback used only when the persistent bridge cannot start. */
+function execAtspi(args, timeoutMs = ATSPI_TIMEOUT_MS, signal) {
+    return new Promise((resolve) => {
+        if (process.platform !== "linux")
+            return resolve(null);
+        const script = atspiScriptPath();
+        if (!script)
+            return resolve(null);
+        if (signal?.aborted)
+            return resolve(null);
+        let settled = false;
+        const done = (value) => {
+            if (settled)
+                return;
+            settled = true;
+            signal?.removeEventListener("abort", onAbort);
+            resolve(value);
+        };
+        const onAbort = () => done(null);
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+            const child = (0, node_child_process_1.execFile)("python3", [script, ...args], {
+                timeout: timeoutMs,
+                maxBuffer: 512 * 1024,
+                signal,
+                env: { ...process.env, OPENDIVE_PID: String(process.pid) },
+            }, (err, stdout) => {
+                if (err)
+                    return done(null);
+                done(String(stdout || ""));
+            });
+            child.on("error", () => done(null));
+        }
+        catch {
+            done(null);
+        }
+    });
+}
+function legacyAtspiResponse(op, out) {
+    try {
+        const parsed = JSON.parse(out);
+        if (op === "find" || op === "list") {
+            if (!Array.isArray(parsed))
+                return null;
+            return { id: null, ok: true, hits: parsed };
+        }
+        if (op === "apps") {
+            if (!Array.isArray(parsed))
+                return null;
+            return { id: null, ok: true, apps: parsed };
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+            return null;
+        const match = parsed;
+        const response = { id: null, ok: match.ok === true, match };
+        if (typeof match.error === "string")
+            response.error = match.error;
+        return response;
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * Try the persistent bridge first; fall back to one-shot execFile only when
+ * the bridge cannot start or transport fails. Aborts and per-request timeouts
+ * return null instead of spawning a second helper.
+ */
+async function atspiRequest(req, fallbackArgs, signal) {
+    if (process.platform !== "linux")
+        return null;
+    if (!atspiScriptPath())
+        return null;
+    if (signal?.aborted)
+        return null;
+    const bridge = getAtspiBridge();
+    if (bridge) {
+        try {
+            return await bridge.request({ ...req, pid: process.pid, wayland: req.wayland ?? isWaylandEnv() }, { signal, timeoutMs: ATSPI_BRIDGE_TIMEOUT_MS });
+        }
+        catch (err) {
+            if (signal?.aborted)
+                return null;
+            if (err instanceof atspiBridge_1.AtspiBridgeError) {
+                if (err.code === "aborted" || err.code === "timeout" || err.code === "shutdown")
+                    return null;
+            }
+            console.error("[atspi] bridge unavailable, using one-shot helper:", err instanceof Error ? err.message : String(err));
+        }
+    }
+    const out = await execAtspi(fallbackArgs, ATSPI_TIMEOUT_MS, signal);
+    if (out == null)
+        return null;
+    return legacyAtspiResponse(req.op, out);
+}
+/** Cached query for find/show_numbers only; fresh requests never read or write the cache. */
+async function atspiQuery(req, fallbackArgs, opts = {}) {
+    if (process.platform !== "linux")
+        return [];
+    const key = opts.fresh ? undefined : opts.cacheKey;
+    if (key) {
+        const cached = atspiCache.get(key);
+        if (cached && Date.now() - cached.at < ATSPI_CACHE_TTL_MS)
+            return cached.hits;
+    }
+    const response = await atspiRequest(req, fallbackArgs, opts.signal);
+    if (!response || !response.ok)
+        return [];
+    const hits = (0, targeting_1.parseAtspiHits)(JSON.stringify(response.hits ?? []));
+    if (key) {
+        atspiCache.set(key, { at: Date.now(), hits });
+        if (atspiCache.size > 16) {
+            const oldest = atspiCache.keys().next().value;
+            if (oldest !== undefined)
+                atspiCache.delete(oldest);
+        }
+    }
+    return hits;
+}
+function atspiFind(target, fresh = false, signal) {
+    return atspiQuery({ op: "find", target }, [target], { cacheKey: `find:${target.trim().toLowerCase()}`, fresh, signal });
+}
+function atspiList(limit = 48, fresh = false, signal) {
+    return atspiQuery({ op: "list", limit }, ["--list", String(limit)], { cacheKey: `--list:${limit}`, fresh, signal });
+}
+/** Always fresh (never cached): confirms a pinned control in its owning window. */
+async function atspiMatches(windowToken, controlToken, name = "", signal) {
+    if (process.platform !== "linux")
+        return { ok: false, error: "AT-SPI is Linux-only" };
+    if (!windowToken || !controlToken)
+        return { ok: false, error: "missing window or control token" };
+    const args = ["--matches", windowToken, controlToken];
+    const canonicalName = name.trim();
+    if (canonicalName)
+        args.push(canonicalName);
+    const response = await atspiRequest({ op: "matches", window: windowToken, control: controlToken, name: canonicalName }, args, signal);
+    if (response == null) {
+        return { ok: false, error: signal?.aborted ? "AT-SPI verification aborted" : "AT-SPI helper unavailable" };
+    }
+    const match = response.match ?? { ok: false, error: response.error || "control not found" };
+    return (0, targeting_1.parseAtspiMatch)(JSON.stringify(match));
+}
+/** Fresh find + verify in a single helper invocation (never cached). */
+async function atspiResolve(query, windowToken = "", signal) {
+    if (process.platform !== "linux")
+        return { ok: false, error: "AT-SPI is Linux-only" };
+    const args = ["--resolve", query];
+    if (windowToken)
+        args.push("--window", windowToken);
+    const response = await atspiRequest({ op: "resolve", target: query, window: windowToken || undefined }, args, signal);
+    if (response == null) {
+        return { ok: false, error: signal?.aborted ? "AT-SPI lookup aborted" : "AT-SPI helper unavailable" };
+    }
+    const match = response.match ?? { ok: false, error: response.error || "control not found" };
+    return (0, targeting_1.parseAtspiMatch)(JSON.stringify(match));
+}
+async function atspiAppsStatus(signal) {
+    if (process.platform !== "linux")
+        return { available: false, apps: [] };
+    const response = await atspiRequest({ op: "apps" }, ["--apps"], signal);
+    if (!response || !response.ok)
+        return { available: false, apps: [] };
+    const apps = (0, targeting_1.parseAtspiApps)(JSON.stringify(response.apps ?? []));
+    return { available: true, apps };
+}
+async function resolveAtspiTarget(action, target, signal) {
+    const pinnedWindow = action.window?.trim() || "";
+    const pinnedControl = action.control?.trim() || "";
+    let match;
+    if (pinnedWindow && pinnedControl) {
+        // Tokens are the control identity: one fresh verification call, no
+        // separate find spawn and no raw model-name exact comparison.
+        match = await atspiMatches(pinnedWindow, pinnedControl, "", signal);
+        if (!match.ok) {
+            return {
+                ok: false,
+                error: `control "${target}" vanished or changed since it was located (${match.error || "no longer in its window"})`,
+            };
+        }
+        if (match.window && match.window !== pinnedWindow) {
+            return { ok: false, error: `active window changed for "${target}"` };
+        }
+        if (match.control && match.control !== pinnedControl) {
+            return { ok: false, error: `control "${target}" changed since it was located` };
+        }
+    }
+    else {
+        // Text-only (or partial-token) target: fresh find + verify in one helper
+        // invocation, returning canonical tokens from the re-query.
+        match = await atspiResolve(target, pinnedWindow, signal);
+        if (!match.ok) {
+            return { ok: false, error: match.error || `no accessible control matched "${target}" in the active window` };
+        }
+        if (pinnedWindow && match.window && match.window !== pinnedWindow) {
+            return { ok: false, error: `active window changed for "${target}"` };
+        }
+        if (pinnedControl && match.control && match.control !== pinnedControl) {
+            return { ok: false, error: `control "${target}" changed since it was located` };
+        }
+    }
+    const windowToken = match.window || pinnedWindow;
+    const controlToken = match.control || pinnedControl;
+    if (!windowToken || !controlToken) {
+        return { ok: false, error: `accessible control "${target}" has no verification token` };
+    }
+    const cell = (0, targeting_1.atspiRectToGrid)({ x: match.x ?? 0, y: match.y ?? 0, width: match.width ?? 0, height: match.height ?? 0 }, currentScreenGeometry());
+    if (!cell)
+        return { ok: false, error: `control "${target}" moved outside the captured frame` };
+    return { ok: true, click_x: cell.click_x, click_y: cell.click_y, window: windowToken, control: controlToken };
+}
+function atspiToGrid(hits) {
+    return (0, targeting_1.atspiHitsToGrid)(hits, currentScreenGeometry());
+}
+let tesseractChecked = false;
+let tesseractPath = null;
+function findTesseract() {
+    if (tesseractChecked)
+        return tesseractPath;
+    tesseractChecked = true;
+    tesseractPath = null;
+    for (const dir of (process.env.PATH || "").split(":")) {
+        if (!dir)
+            continue;
+        const candidate = path.join(dir, "tesseract");
+        try {
+            fs.accessSync(candidate, fs.constants.X_OK);
+            tesseractPath = candidate;
+            break;
+        }
+        catch {
+            /* keep looking */
+        }
+    }
+    return tesseractPath;
+}
+/** Optional local OCR fallback on the newest live frame; skipped if tesseract is absent. */
+function ocrFindOnLiveFrame(query, signal) {
+    const bin = findTesseract();
+    if (!bin)
+        return Promise.resolve({ available: false, hits: [], error: "tesseract not found on PATH" });
+    if (signal?.aborted)
+        return Promise.resolve({ available: true, hits: [], error: "OCR aborted" });
+    const frame = liveBus?.latest();
+    if (!frame)
+        return Promise.resolve({ available: true, hits: [], error: "no live frame" });
+    return new Promise((resolve) => {
+        let done = false;
+        let stdout = "";
+        let timer = null;
+        let child = null;
+        const cleanup = () => {
+            if (timer)
+                clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
+        };
+        const finish = (result) => {
+            if (done)
+                return;
+            done = true;
+            cleanup();
+            resolve(result);
+        };
+        const killChild = () => {
+            try {
+                child?.kill("SIGKILL");
+            }
+            catch {
+                /* ignore */
+            }
+        };
+        const onAbort = () => {
+            killChild();
+            finish({ available: true, hits: [], error: "OCR aborted" });
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        const proc = (0, node_child_process_1.spawn)(bin, ["stdin", "stdout", "--psm", "11", "tsv"], { stdio: ["pipe", "pipe", "ignore"] });
+        child = proc;
+        timer = setTimeout(() => {
+            killChild();
+            finish({ available: true, hits: [], error: "OCR timed out" });
+        }, 1500);
+        proc.stdout.on("data", (chunk) => {
+            stdout += chunk.toString("utf8");
+            if (stdout.length > 2_000_000) {
+                killChild();
+                finish({ available: true, hits: [], error: "OCR output too large" });
+            }
+        });
+        proc.on("error", () => finish({ available: true, hits: [], error: "OCR failed to start" }));
+        proc.on("close", () => {
+            if (done)
+                return;
+            const words = (0, ocr_1.parseTesseractTsv)(stdout);
+            const matched = (0, ocr_1.matchOcrWords)(words, query, 6);
+            finish({ available: true, hits: (0, ocr_1.ocrWordsToGrid)(matched, currentScreenGeometry()) });
+        });
+        proc.stdin.on("error", () => { });
+        proc.stdin.end(frame.jpeg);
+    });
+}
+/** Read /proc entries and detect Chrome/Chromium main browser processes. */
+function readChromeProcesses() {
+    if (process.platform !== "linux")
+        return [];
+    const records = [];
+    try {
+        for (const entry of fs.readdirSync("/proc")) {
+            if (!/^\d+$/.test(entry))
+                continue;
+            let exe = "";
+            try {
+                exe = fs.readlinkSync(`/proc/${entry}/exe`);
+            }
+            catch {
+                /* process exited or permission denied */
+            }
+            let argv = [];
+            try {
+                argv = fs.readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0").filter(Boolean);
+            }
+            catch {
+                /* process exited or unreadable */
+            }
+            if (!exe && !argv.length)
+                continue;
+            records.push({ pid: Number(entry), exe, argv });
+        }
+    }
+    catch {
+        return [];
+    }
+    return (0, targeting_1.detectChromeProcesses)(records);
+}
+function broadcastChromeAccessibility() {
+    const payload = { ...chromeAccessibility };
+    if (settingsWin && !settingsWin.isDestroyed()) {
+        settingsWin.webContents.send("opendive:event", {
+            type: "chrome-accessibility",
+            chromeAccessibility: payload,
+        });
+    }
+    sendBar({ type: "chrome-accessibility", chromeAccessibility: payload });
+}
+/**
+ * Startup/runtime check: warn once when Chrome is running but does not expose
+ * AT-SPI accessibility, and remember the status for Settings. Never restarts
+ * or reconfigures Chrome without the explicit Settings button.
+ */
+async function checkChromeAccessibility() {
+    if (process.platform !== "linux") {
+        chromeAccessibility = {
+            running: false,
+            exposed: true,
+            forceRendererAccessibility: false,
+            helperAvailable: true,
+            warning: "",
+            checkedAt: Date.now(),
+        };
+        return chromeAccessibility;
+    }
+    const processes = readChromeProcesses();
+    if (!processes.length) {
+        const wasWarning = Boolean(chromeAccessibility.warning);
+        chromeAccessibility = {
+            running: false,
+            exposed: true,
+            forceRendererAccessibility: false,
+            helperAvailable: true,
+            warning: "",
+            checkedAt: Date.now(),
+        };
+        if (chromeAccessibilityWarned || wasWarning)
+            chromeAccessibilityWarned = false;
+        broadcastChromeAccessibility();
+        return chromeAccessibility;
+    }
+    const forceRendererAccessibility = processes.some((p) => p.forceRendererAccessibility);
+    let appsStatus = await atspiAppsStatus();
+    if (!appsStatus.available) {
+        // The first AT-SPI call after startup can be slow while the registry
+        // wakes up. Retry once before warning that the helper is unavailable.
+        await sleep(900);
+        appsStatus = await atspiAppsStatus();
+    }
+    const next = (0, targeting_1.evaluateChromeAccessibility)(true, appsStatus.apps, Date.now(), appsStatus.available, forceRendererAccessibility);
+    const changed = next.warning !== chromeAccessibility.warning ||
+        next.exposed !== chromeAccessibility.exposed ||
+        next.forceRendererAccessibility !== chromeAccessibility.forceRendererAccessibility;
+    chromeAccessibility = next;
+    if (next.warning) {
+        if (!chromeAccessibilityWarned) {
+            chromeAccessibilityWarned = true;
+            console.error("[chrome]", next.warning);
+        }
+        if (changed)
+            sendBar({ type: "notice", message: next.warning });
+    }
+    else {
+        chromeAccessibilityWarned = false;
+        if (changed)
+            console.error("[chrome] AT-SPI accessibility exposed");
+    }
+    if (changed)
+        broadcastChromeAccessibility();
+    return chromeAccessibility;
+}
+function chromePidAlive(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (err) {
+        const code = err?.code;
+        return code === "EPERM";
+    }
+}
+/**
+ * Explicit user action from Settings. Gracefully stops the running Chrome
+ * main process, relaunches the same binary with its user-data-dir/profile
+ * arguments plus accessibility and restore flags, then re-checks AT-SPI.
+ */
+async function enableChromeAccessibility() {
+    if (process.platform !== "linux") {
+        return {
+            ok: false,
+            restarted: false,
+            message: "Chrome accessibility setup is Linux-only.",
+            chromeAccessibility: { ...chromeAccessibility },
+        };
+    }
+    if (chromeRestartInProgress) {
+        return {
+            ok: false,
+            restarted: false,
+            message: "Chrome restart is already in progress.",
+            chromeAccessibility: { ...chromeAccessibility },
+        };
+    }
+    chromeRestartInProgress = true;
+    try {
+        await checkChromeAccessibility();
+        if (!chromeAccessibility.helperAvailable) {
+            return {
+                ok: false,
+                restarted: false,
+                message: chromeAccessibility.warning || "The Linux AT-SPI helper is unavailable.",
+                chromeAccessibility: { ...chromeAccessibility },
+            };
+        }
+        const processes = readChromeProcesses();
+        const plan = (0, targeting_1.planChromeAccessibilityRelaunch)(processes, chromeAccessibility.exposed);
+        if (!plan.needed) {
+            return {
+                ok: plan.reason === "already-exposed",
+                restarted: false,
+                message: plan.message,
+                chromeAccessibility: { ...chromeAccessibility },
+            };
+        }
+        try {
+            process.kill(plan.pid, "SIGTERM");
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            await checkChromeAccessibility();
+            return {
+                ok: false,
+                restarted: false,
+                message: `Could not close Chrome gracefully: ${message}`,
+                chromeAccessibility: { ...chromeAccessibility },
+            };
+        }
+        const deadline = Date.now() + 4000;
+        while (chromePidAlive(plan.pid) && Date.now() < deadline) {
+            await sleep(120);
+        }
+        if (chromePidAlive(plan.pid)) {
+            await checkChromeAccessibility();
+            return {
+                ok: false,
+                restarted: false,
+                message: "Chrome did not exit after SIGTERM. Close Chrome manually and try again.",
+                chromeAccessibility: { ...chromeAccessibility },
+            };
+        }
+        try {
+            await new Promise((resolve, reject) => {
+                const child = (0, node_child_process_1.spawn)(plan.binary, plan.args, { detached: true, stdio: "ignore" });
+                child.once("spawn", () => {
+                    child.unref();
+                    resolve();
+                });
+                child.once("error", reject);
+            });
+            console.error("[chrome] relaunched with accessibility:", plan.binary, plan.args.join(" "));
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            await checkChromeAccessibility();
+            return {
+                ok: false,
+                restarted: false,
+                message: `Could not start Chrome again: ${message}`,
+                chromeAccessibility: { ...chromeAccessibility },
+            };
+        }
+        await sleep(3000);
+        let status = await checkChromeAccessibility();
+        if (status.running && !status.exposed) {
+            await sleep(1500);
+            status = await checkChromeAccessibility();
+        }
+        return {
+            ok: status.exposed,
+            restarted: true,
+            message: status.exposed ? "Chrome restarted with accessibility enabled." : status.warning || "Chrome restarted, accessibility is still not detected.",
+            chromeAccessibility: { ...status },
+        };
+    }
+    finally {
+        chromeRestartInProgress = false;
+    }
+}
+/**
+ * Freefall-style background delegation: the realtime model keeps the
+ * conversation while the DeepSeek Flash planner runs a longer multi-step job
+ * on the shared live frames and executor and posts a note when it finishes.
+ */
+async function handleLiveTaskCall(backend, callId, op, text) {
+    if (op === "status") {
+        return liveDelegateRunning
+            ? `The background planner is working on: ${liveDelegateTask}`
+            : "No delegated task is running.";
+    }
+    if (op === "stop") {
+        if (!liveDelegateRunning)
+            return "No delegated task is running.";
+        liveDelegateAbort?.abort();
+        liveDelegateSession?.stop();
+        return "Stopping the delegated planner task.";
+    }
+    if (op !== "delegate")
+        return `Unknown task op ${op}`;
+    if (liveDelegateRunning)
+        return `A delegated task is already running: ${liveDelegateTask}`;
+    const taskText = text.trim();
+    if (!taskText)
+        return "task op=delegate needs text.";
+    if (!cfg.actorConfigured)
+        return "No planner model is configured. Add a provider key or select OPENDIVE_PROVIDER openrouter, ollama, or compatible to use delegate.";
+    const bus = liveBus;
+    const executor = liveExecutor;
+    if (!bus || !executor)
+        return "Screen control is not ready yet.";
+    // The delegate owns the acting turn for its whole run, so live act calls
+    // cannot interleave clicks with the planner.
+    const release = tryAcquireLiveAct(`delegate:${callId}`);
+    if (!release)
+        return "Busy: another action is still running. Wait for it to finish before delegating.";
+    const abort = new AbortController();
+    liveDelegateAbort = abort;
+    liveDelegateCallId = callId;
+    liveDelegateRunning = true;
+    liveDelegateTask = taskText.slice(0, 300);
+    console.error("[live] delegate start:", JSON.stringify(taskText.slice(0, 200)));
+    void (async () => {
+        let state = "done";
+        let summary = "";
+        try {
+            const actor = new model_1.DeepSeekActor({
+                apiKey: cfg.apiKey,
+                baseURL: cfg.baseURL,
+                model: cfg.model,
+                maxTokens: 512,
+                temperature: 0.1,
+                timeoutMs: 60_000,
+                maxRetries: 2,
+                extraBody: cfg.provider === "nim" ? { chat_template_kwargs: { enable_thinking: false } } : undefined,
+            });
+            const blockedLaunch = async () => ({
+                ok: false,
+                error: "background launch is disabled. Open things visibly with the cursor: click the address bar or dock/launcher icon, type, and press Return.",
+            });
+            const cursorExecutor = new Proxy(executor, {
+                get(target, prop, receiver) {
+                    if (prop === "launch")
+                        return blockedLaunch;
+                    const value = Reflect.get(target, prop, receiver);
+                    return typeof value === "function" ? value.bind(target) : value;
+                },
+            });
+            const session = new session_1.AgentSession({
+                actor,
+                executor: cursorExecutor,
+                frames: bus,
+                confirm: cfg.confirm,
+                localCommands: true,
+                coordinateReview: freshCoordinateReviewBoxes,
+                ui: {
+                    status: () => { },
+                    confirm: async (question, signal) => requestConfirmation(question, signal),
+                },
+                onEvent: (type, data) => {
+                    if (type === "action.executed")
+                        liveLastActionAt = Date.now();
+                    if (type === "action.executed" || type === "model.decision") {
+                        console.error("[live] delegate", type, JSON.stringify(data).slice(0, 160));
+                    }
+                },
+            });
+            liveDelegateSession = session;
+            const res = await session.run(taskText, abort.signal);
+            summary = res.reason || res.decision;
+            state = res.ok ? "done" : res.decision === "stopped" ? "stopped" : "failed";
+        }
+        catch (err) {
+            summary = err instanceof Error ? err.message : String(err);
+            state = "failed";
+        }
+        finally {
+            release();
+            if (liveDelegateAbort === abort) {
+                liveDelegateAbort = null;
+                liveDelegateSession = null;
+                liveDelegateRunning = false;
+                liveDelegateTask = "";
+                liveDelegateCallId = null;
+            }
+            console.error("[live] delegate end:", state, summary.slice(0, 200));
+            // Queue the note if the socket is reconnecting; it flushes on ready.
+            deliverLiveNote(`[Opendive note] Delegated task ended (${state}): ${summary}`.slice(0, 500));
+        }
+    })();
+    return `Delegated to the background planner: "${taskText.slice(0, 200)}". It is working now; you will get a note when it ends. Keep talking to the user and do not act on the screen yourself until the note arrives.`;
+}
+function handleLiveEvent(ev, backend) {
+    if (liveBackend !== backend)
+        return;
+    switch (ev.kind) {
+        case "ready":
+            liveReady = true;
+            console.error("[live] ready", backend.provider, backend.model);
+            setState("listening");
+            sendOverlay({ type: "status", state: "listening" });
+            sendOverlay({ type: "agent-pointer", x: 500, y: 500, click: false });
+            sendVoiceEvent("listening", { model: `${backend.provider}:${backend.model}` });
+            flushLiveNotes(backend);
+            if (liveBus?.latest())
+                sendLiveFrame(backend, liveBus.latest().jpeg);
+            // Only a connection that stays up resets the reconnect backoff, so a
+            // provider that accepts then immediately drops cannot cause a storm.
+            if (liveStableTimer)
+                clearTimeout(liveStableTimer);
+            liveStableTimer = setTimeout(() => {
+                liveStableTimer = null;
+                liveReconnectAttempts = 0;
+            }, 10_000);
+            liveStableTimer.unref?.();
+            break;
+        case "speech_start":
+            liveUserSpeaking = true;
+            liveAgentText = "";
+            livePendingUser = "";
+            liveInputAccum = "";
+            liveLastActKey = "";
+            liveActRepeats = 0;
+            liveLastActThumb = null;
+            liveActionAbort?.abort();
+            console.error("[live] user speech");
+            sendVoiceEvent("speech");
+            if (liveBus?.latest())
+                sendLiveFrame(backend, liveBus.latest().jpeg);
+            break;
+        case "speech_end":
+            liveUserSpeaking = false;
+            liveSpeechEndedAt = Date.now();
+            if (liveBus?.latest())
+                sendLiveFrame(backend, liveBus.latest().jpeg);
+            break;
+        case "user_transcript": {
+            // Gemini streams input transcription chunks; accumulate non-final ones.
+            if (ev.final)
+                liveInputAccum = ev.text;
+            else
+                liveInputAccum += ev.text;
+            const transcript = liveInputAccum || ev.text;
+            console.error("[live] heard:", JSON.stringify(transcript));
+            livePendingUser = transcript;
+            sendBar({ type: "voice", state: "transcript", text: transcript, latencyMs: 0, model: `${backend.provider}-live` });
+            setTimeout(() => {
+                if (liveBackend === backend && !liveUserSpeaking && !running) {
+                    sendVoiceEvent("listening");
+                    setState("listening");
+                }
+            }, 900).unref?.();
+            break;
+        }
+        case "interrupted":
+            // The server discarded the model's in-progress turn; do not finalize it.
+            liveAgentText = "";
+            console.error("[live] interrupted");
+            break;
+        case "agent_text":
+            if (ev.text)
+                liveAgentText += ev.text;
+            if (ev.final) {
+                const text = liveAgentText.trim();
+                liveAgentText = "";
+                console.error("[live] agent reply:", JSON.stringify(text));
+                if (text) {
+                    rememberLive("agent", text);
+                    sendBar({ type: "done", summary: text });
+                }
+            }
+            break;
+        case "tool_call":
+            void handleLiveCalls(backend, ev.calls);
+            break;
+        case "tool_cancel":
+            console.error("[live] tool cancel:", JSON.stringify(ev.ids));
+            if (liveActiveCallId && ev.ids.includes(liveActiveCallId))
+                liveActionAbort?.abort();
+            if (liveDelegateCallId && ev.ids.includes(liveDelegateCallId)) {
+                liveDelegateAbort?.abort();
+                liveDelegateSession?.stop();
+            }
+            break;
+        case "turn_complete":
+            if (livePendingUser) {
+                rememberLive("user", livePendingUser);
+                livePendingUser = "";
+            }
+            if (!liveUserSpeaking) {
+                sendVoiceEvent("listening");
+                setState("listening");
+            }
+            break;
+        case "error": {
+            console.error("[live] error:", ev.message);
+            sendBar({ type: "error", message: `Live error: ${ev.message}` });
+            break;
+        }
+        case "closed": {
+            if (liveBackend !== backend)
+                return;
+            console.error("[live] closed:", ev.reason || "");
+            const wasPaused = voicePaused;
+            liveReady = false;
+            if (liveStableTimer) {
+                clearTimeout(liveStableTimer);
+                liveStableTimer = null;
+            }
+            liveActionAbort?.abort();
+            liveActionAbort = null;
+            liveBackend = null;
+            try {
+                backend.close();
+            }
+            catch {
+                /* ignore */
+            }
+            if (!wasPaused && !quitting) {
+                if (liveRestartTimer)
+                    clearTimeout(liveRestartTimer);
+                // Keep the portal session, capture, executor and microphone alive and
+                // replace only the live socket: reconnecting costs one handshake
+                // instead of a full screen-share and capture restart.
+                const canReuseScreen = Boolean(cfg.liveConfigured && liveBus && liveExecutor && liveAbort && !liveAbort.signal.aborted);
+                if (canReuseScreen) {
+                    const attempt = liveReconnectAttempts;
+                    const delay = Math.min(8000, Math.round(350 * Math.pow(2, Math.min(attempt, 5))));
+                    liveRestartTimer = setTimeout(() => {
+                        liveRestartTimer = null;
+                        if (voicePaused || quitting || liveBackend)
+                            return;
+                        void reconnectLiveBackend(attempt);
+                    }, delay);
+                }
+                else {
+                    cleanupLive();
+                    liveRestartTimer = setTimeout(() => {
+                        liveRestartTimer = null;
+                        if (voicePaused || quitting)
+                            return;
+                        if (cfg.liveConfigured)
+                            void startLiveSession();
+                        else if (cfg.voiceConfigured)
+                            startListening();
+                    }, 800);
+                    if (cfg.voiceConfigured && !voiceListener)
+                        startListening();
+                }
+                liveRestartTimer.unref?.();
+            }
+            break;
+        }
+    }
+}
+const thumbCache = new WeakMap();
+/** Downscaled grayscale thumbnail of a JPEG frame for pixel-level change checks. */
+function grayThumb(jpeg, width = 160) {
+    if (width === 160) {
+        const hit = thumbCache.get(jpeg);
+        if (hit !== undefined)
+            return hit;
+    }
+    const result = computeGrayThumb(jpeg, width);
+    if (width === 160)
+        thumbCache.set(jpeg, result);
+    return result;
+}
+function computeGrayThumb(jpeg, width) {
+    try {
+        const img = electron_1.nativeImage.createFromBuffer(jpeg);
+        if (img.isEmpty())
+            return null;
+        const size = img.getSize();
+        if (!size.width || !size.height)
+            return null;
+        const height = Math.max(1, Math.round((size.height * width) / size.width));
+        const bmp = img.resize({ width, height, quality: "good" }).toBitmap();
+        const pixels = width * height;
+        if (bmp.length < pixels * 4)
+            return null;
+        const gray = new Uint8Array(pixels);
+        for (let i = 0; i < pixels; i += 1) {
+            const o = i * 4;
+            gray[i] = Math.round(0.114 * bmp[o] + 0.587 * bmp[o + 1] + 0.299 * bmp[o + 2]);
+        }
+        return { data: gray, width, height };
+    }
+    catch {
+        return null;
+    }
+}
+function thumbChanged(prev, next) {
+    if (!prev || !next)
+        return true;
+    if (prev.width !== next.width || prev.height !== next.height)
+        return true;
+    return (0, frameDiff_1.diffGray)(prev.data, next.data, prev.width, prev.height).changed;
+}
+/** Send a frame and remember it as the newest view the model has seen. */
+function sendLiveFrame(backend, jpeg) {
+    liveLastFrameSentAt = Date.now();
+    const thumb = grayThumb(jpeg);
+    if (thumb)
+        liveModelFrameThumb = thumb;
+    backend.sendFrame(jpeg);
+}
+async function liveFrameLoop(bus, backend, signal) {
+    let lastId = bus.latest()?.id ?? 0;
+    const maxFps = Math.max(0.1, backend.maxFps || 1);
+    const minGap = 1000 / maxFps;
+    const idleGap = Math.max(minGap, 2000);
+    while (!signal.aborted && liveBackend === backend) {
+        const f = await bus.waitForNext(lastId, 500);
+        if (signal.aborted || liveBackend !== backend)
+            break;
+        const now = Date.now();
+        let changed = false;
+        if (f) {
+            lastId = Math.max(lastId, f.id);
+            if (liveReady)
+                changed = thumbChanged(liveModelFrameThumb, grayThumb(f.jpeg));
+        }
+        if (!changed) {
+            // Idle keepalive (Freefall sends one too): a still screen produces no
+            // new frames, and an empty stream lets the live session time out.
+            if (liveReady && liveLastFrameSentAt && now - liveLastFrameSentAt > 60_000) {
+                const latest = bus.latest();
+                if (latest) {
+                    lastId = Math.max(lastId, latest.id);
+                    sendLiveFrame(backend, latest.jpeg);
+                }
+            }
+            continue;
+        }
+        // Freefall-style activity pacing, capped at the provider max fps:
+        // 1/maxFps while the user speaks, the agent acts or a delegate runs;
+        // a slower idle gap (3 s) for a quiet screen. Sleep in short slices so a
+        // speech_start or action wake-up shortens the remaining wait at once.
+        while (!signal.aborted && liveBackend === backend) {
+            const active = liveUserSpeaking || Date.now() - liveLastActionAt < 8000 || liveDelegateRunning || Boolean(liveDelegateSession);
+            const wait = active ? minGap : idleGap;
+            const remain = wait - (Date.now() - liveLastFrameSentAt);
+            if (remain <= 0)
+                break;
+            await abortableLiveWait(Math.min(remain, 200), signal);
+        }
+        if (signal.aborted || liveBackend !== backend)
+            break;
+        // Send the newest frame, not the one that triggered the wait.
+        const fresh = bus.latest() ?? f;
+        lastId = Math.max(lastId, fresh.id);
+        const freshThumb = grayThumb(fresh.jpeg);
+        if (!thumbChanged(liveModelFrameThumb, freshThumb))
+            continue;
+        sendLiveFrame(backend, fresh.jpeg);
+    }
+}
+/**
+ * Wait for a real pixel change after an action, let the screen settle, then
+ * return the newest frame. Comparing JPEG bytes counted the moved cursor
+ * overlay as a change and returned the pre-action screen; comparing pixels
+ * ignores that and waits for the app to actually react (Freefall's settle).
+ */
+async function waitForSettledFrame(before, backend, opts, signal) {
+    const started = Date.now();
+    const deadline = started + opts.timeoutMs;
+    const beforeThumb = before ? grayThumb(before) : null;
+    const stopped = () => Boolean(signal?.aborted) || liveBackend !== backend;
+    while (Date.now() < started + opts.minMs && !stopped()) {
+        await abortableLiveWait(40, signal ?? new AbortController().signal);
+    }
+    let latest = liveBus?.latest()?.jpeg;
+    if (stopped())
+        return { frame: latest, changed: false };
+    if (!before || !beforeThumb) {
+        return { frame: latest, changed: Boolean(latest && before && !latest.equals(before)) };
+    }
+    let seen = latest;
+    let seenThumb = latest ? grayThumb(latest) : null;
+    const isChanged = () => Boolean(seenThumb && thumbChanged(beforeThumb, seenThumb));
+    // Wait until the screen has been visually quiet for settleMs, not just
+    // changed once: a window that is still loading or animating would otherwise
+    // hand the model a mid-transition frame to click on.
+    let prevThumb = beforeThumb;
+    let lastChangeAt = Date.now();
+    while (Date.now() < deadline && !stopped()) {
+        latest = liveBus?.latest()?.jpeg;
+        if (latest !== seen) {
+            seen = latest;
+            const nextThumb = latest ? grayThumb(latest) : null;
+            if (nextThumb && prevThumb && thumbChanged(prevThumb, nextThumb))
+                lastChangeAt = Date.now();
+            seenThumb = nextThumb;
+            if (nextThumb)
+                prevThumb = nextThumb;
+        }
+        if (isChanged() && Date.now() - lastChangeAt >= opts.settleMs)
+            break;
+        await abortableLiveWait(40, signal ?? new AbortController().signal);
+    }
+    return { frame: latest, changed: isChanged() };
+}
+function cleanupLive() {
+    stopLiveLocalLane();
+    liveReady = false;
+    liveUserSpeaking = false;
+    liveActionAbort?.abort();
+    liveActionAbort = null;
+    liveActiveCallId = null;
+    if (liveStableTimer) {
+        clearTimeout(liveStableTimer);
+        liveStableTimer = null;
+    }
+    const backend = liveBackend;
+    liveBackend = null;
+    try {
+        backend?.close();
+    }
+    catch {
+        /* ignore */
+    }
+    const mic = liveMic;
+    liveMic = null;
+    liveMicToken = null;
+    mic?.stop();
+    liveAudioGate = null;
+    if (liveRestartTimer) {
+        clearTimeout(liveRestartTimer);
+        liveRestartTimer = null;
+    }
+    const aec = liveAec;
+    liveAec = null;
+    if (aec)
+        liveAecCleanup = aec.cleanup().catch(() => { });
+    const native = liveNativeFrames;
+    liveNativeFrames = null;
+    native?.stop();
+    const cap = liveCapture;
+    liveCapture = null;
+    if (cap)
+        void cap.stop().catch(() => { });
+    const portal = livePortal;
+    livePortal = null;
+    if (portal)
+        void portal.close().catch(() => { });
+    const abort = liveAbort;
+    liveAbort = null;
+    try {
+        abort?.abort();
+    }
+    catch {
+        /* ignore */
+    }
+    liveExecutor = null;
+    liveBus = null;
+    liveResumeHandle = null;
+    liveAgentText = "";
+    liveDelegateAbort?.abort();
+    liveDelegateAbort = null;
+    try {
+        liveDelegateSession?.stop();
+    }
+    catch {
+        /* ignore */
+    }
+    liveDelegateSession = null;
+    liveDelegateRunning = false;
+    liveDelegateTask = "";
+    liveDelegateCallId = null;
+    liveActLockOwner = null;
+    liveAnsweredCalls.clear();
+    liveInFlightCalls.clear();
+    livePendingNotes.length = 0;
+    liveInputAccum = "";
+    livePendingUser = "";
+    liveLastActKey = "";
+    liveActRepeats = 0;
+    liveLastActThumb = null;
+    liveLastActionBeforeThumb = null;
+    liveLastActionBeforeJpeg = null;
+    liveModelFrameThumb = null;
+    liveLastFrameSentAt = 0;
+    liveLastActionAt = 0;
+    liveLastToolResultAt = 0;
+    liveSpeechEndedAt = 0;
+    liveReconnectAttempts = 0;
+    liveResumeHandle = null;
+    if (process.platform !== "linux")
+        sendBar({ type: "live-mic", active: false });
+    sendOverlay({ type: "agent-pointer-hide" });
+}
+function scheduleLiveRestart(delay) {
+    if (liveRestartTimer)
+        clearTimeout(liveRestartTimer);
+    liveRestartTimer = setTimeout(() => {
+        liveRestartTimer = null;
+        if (voicePaused || quitting)
+            return;
+        if (liveStarting) {
+            scheduleLiveRestart(400);
+            return;
+        }
+        if (liveBackend)
+            return;
+        if (cfg.liveConfigured)
+            void startLiveSession();
+        else if (cfg.voiceConfigured)
+            startListening();
+    }, delay);
+    liveRestartTimer.unref?.();
+}
+function liveBackendOptions() {
+    return {
+        apiKey: liveApiKey(),
+        model: liveModelName(),
+        prompt: LIVE_PROMPT + liveHistoryPrompt(),
+        tools: LIVE_TOOLS,
+        resumeHandle: liveResumeHandle || undefined,
+        onResumeHandle: (handle) => {
+            liveResumeHandle = handle;
+        },
+    };
+}
+/**
+ * Replace only the realtime socket while the portal session, capture,
+ * executor and microphone stay open. Falls back to a full restart if the
+ * provider keeps refusing the connection.
+ */
+async function reconnectLiveBackend(attempt) {
+    if (voicePaused || quitting || liveStarting || liveBackend)
+        return;
+    const bus = liveBus;
+    const abort = liveAbort;
+    if (!bus || !abort || abort.signal.aborted || cfg.liveProvider === "none")
+        return;
+    liveStarting = true;
+    liveReconnectAttempts = attempt + 1;
+    let backend = null;
+    try {
+        console.error("[live] reconnecting", cfg.liveProvider, liveModelName(), liveResumeHandle ? "(resume)" : "(fresh)");
+        const active = (0, live_1.createLiveBackend)(cfg.liveProvider, liveBackendOptions());
+        backend = active;
+        liveBackend = active;
+        active.onEvent((ev) => handleLiveEvent(ev, active));
+        void liveFrameLoop(bus, active, abort.signal);
+        await Promise.race([
+            active.ready,
+            new Promise((_, reject) => setTimeout(() => reject(new Error("Live reconnect timed out")), 12_000)),
+        ]);
+        if (abort.signal.aborted || voicePaused || liveBackend !== active)
+            return;
+        liveReady = true;
+        setState("listening");
+        sendOverlay({ type: "status", state: "listening" });
+        sendVoiceEvent("listening", { model: `${active.provider}:${active.model}` });
+        flushLiveNotes(active);
+        if (bus.latest())
+            sendLiveFrame(active, bus.latest().jpeg);
+        console.error("[live] reconnected", active.provider, active.model);
+    }
+    catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error("[live] reconnect failed:", message);
+        if (liveBackend === backend)
+            liveBackend = null;
+        try {
+            backend?.close();
+        }
+        catch {
+            /* ignore */
+        }
+        // A stale resumption handle must never block the next attempt.
+        if (liveResumeHandle)
+            liveResumeHandle = null;
+        liveReady = false;
+        if (!voicePaused && !quitting) {
+            if (liveRestartTimer)
+                clearTimeout(liveRestartTimer);
+            if (attempt < 3 && liveBus && liveExecutor && liveAbort && !liveAbort.signal.aborted) {
+                liveRestartTimer = setTimeout(() => {
+                    liveRestartTimer = null;
+                    if (voicePaused || quitting || liveBackend)
+                        return;
+                    void reconnectLiveBackend(attempt + 1);
+                }, Math.min(8000, 500 * Math.pow(2, attempt)));
+            }
+            else {
+                cleanupLive();
+                liveRestartTimer = setTimeout(() => {
+                    liveRestartTimer = null;
+                    if (voicePaused || quitting)
+                        return;
+                    if (cfg.liveConfigured)
+                        void startLiveSession();
+                    else if (cfg.voiceConfigured)
+                        startListening();
+                }, 1200);
+                if (cfg.voiceConfigured && !voiceListener)
+                    startListening();
+            }
+            liveRestartTimer.unref?.();
+        }
+    }
+    finally {
+        liveStarting = false;
+    }
+}
+async function startLiveSession() {
+    if (!cfg.liveConfigured || voicePaused || quitting)
+        return;
+    if (liveBackend || liveStarting)
+        return;
+    liveStarting = true;
+    void checkChromeAccessibility();
+    const abort = new AbortController();
+    liveAbort = abort;
+    liveReady = false;
+    console.error("[live] starting", cfg.liveProvider, liveModelName());
+    // Kick off echo-cancel setup in parallel with portal/capture startup so the
+    // microphone is not delayed behind serial pactl calls.
+    await liveAecCleanup;
+    if (voicePaused || quitting || !cfg.liveConfigured) {
+        liveStarting = false;
+        return;
+    }
+    const aecPromise = process.platform === "linux" && cfg.voiceInput === "default"
+        ? (0, voice_1.createEchoCancelSource)().catch(() => null)
+        : Promise.resolve(null);
+    let captureExited = false;
+    try {
+        let bus;
+        if (process.platform === "linux") {
+            const saved = (0, config_1.loadPortalState)(cfg.configDir);
+            const portal = await portal_1.PortalSession.open({
+                persist: true,
+                restoreToken: saved.restoreToken,
+                cursorMode: "embedded",
+                requireInput: true,
+                onStage: (stage) => console.error("[live portal]", stage),
+            });
+            if (abort.signal.aborted || voicePaused) {
+                await portal.close().catch(() => { });
+                return;
+            }
+            livePortal = portal;
+            if (portal.restoreToken && (portal.devices & 3) === 3) {
+                (0, config_1.savePortalState)(cfg.configDir, { restoreToken: portal.restoreToken });
+            }
+            const logicalWidth = portal.stream.width || cfg.captureWidth;
+            const logicalHeight = portal.stream.height || cfg.captureHeight;
+            const frameBus = new capture_1.FrameBus(3);
+            liveBus = frameBus;
+            bus = frameBus;
+            const capture = new capture_1.GstPipeWireCapture({
+                nodeId: portal.stream.nodeId,
+                bus: frameBus,
+                // Capture at the compositor's exact logical resolution: no aspect
+                // distortion, and model coordinates map 1:1 with the desktop.
+                width: logicalWidth,
+                height: logicalHeight,
+                fps: cfg.captureFps,
+                jpegQuality: cfg.jpegQuality,
+                logicalWidth,
+                logicalHeight,
+                onLog: (line) => console.error("[live gst]", line),
+                onFrame: (() => {
+                    const dir = (process.env.OPENDIVE_RECORD_DIR || "").trim();
+                    if (!dir)
+                        return undefined;
+                    try {
+                        fs.mkdirSync(dir, { recursive: true });
+                    }
+                    catch {
+                        return undefined;
+                    }
+                    const t0 = Date.now();
+                    let n = 0;
+                    return (jpeg) => {
+                        const ts = Date.now() - t0;
+                        n += 1;
+                        void fs.promises
+                            .writeFile(path.join(dir, `${String(n).padStart(5, "0")}_${ts}.jpg`), jpeg)
+                            .catch(() => { });
+                    };
+                })(),
+                onExit: (code, tail) => {
+                    // The capture process died: the agent would otherwise reason from a
+                    // frozen screen forever. Surface it and restart the live session.
+                    if (liveCapture !== capture || voicePaused || quitting)
+                        return;
+                    console.error(`[live] capture exited (${code ?? "?"}): ${tail.slice(-160)}`);
+                    sendBar({ type: "error", message: "Screen capture stopped; restarting live session." });
+                    captureExited = true;
+                    if (liveStarting) {
+                        // Startup is still waiting for the first frame: abort that wait so
+                        // catch can restart instead of blocking until the 12 s timeout.
+                        abort.abort();
+                        return;
+                    }
+                    cleanupLive();
+                    scheduleLiveRestart(800);
+                },
+            });
+            liveCapture = capture;
+            capture.start();
+            const first = await Promise.race([
+                frameBus.waitForNext(null, 12_000),
+                new Promise((_, reject) => {
+                    const onAbort = () => reject(new Error("live start aborted"));
+                    if (abort.signal.aborted)
+                        onAbort();
+                    else
+                        abort.signal.addEventListener("abort", onAbort, { once: true });
+                }),
+            ]);
+            if (!first)
+                throw new Error(`No screen frame captured. GStreamer: ${capture.stats().stderrTail.slice(-200) || "no output"}`);
+            console.error(`[live] frame ${first.width}x${first.height} (desktop ${logicalWidth}x${logicalHeight}, jpeg ${first.jpeg.length} bytes)`);
+            if (abort.signal.aborted || voicePaused)
+                return;
+            // Shorter cursor glide and hold for live: the visible cursor still
+            // travels, but a click lands sooner.
+            liveExecutor = new injector_1.PortalExecutor(portal, {
+                logicalWidth,
+                logicalHeight,
+                moveSteps: 3,
+                moveStepMs: 5,
+                clickHoldMs: 20,
+            });
+        }
+        else {
+            // Windows and macOS: Electron desktopCapturer frames at physical pixel
+            // resolution plus the native input bridge, matching NativeExecutor space.
+            const display = electron_1.screen.getPrimaryDisplay();
+            const scale = display.scaleFactor || 1;
+            const pixelWidth = Math.round(display.bounds.width * scale);
+            const pixelHeight = Math.round(display.bounds.height * scale);
+            const frames = new DesktopCapturerFrames(pixelWidth, pixelHeight, Math.max(2, Math.min(cfg.captureFps, 6)), (line) => console.error("[live capture]", line));
+            liveNativeFrames = frames;
+            liveBus = frames;
+            bus = frames;
+            frames.start();
+            const first = await frames.waitForNext(null, 12_000);
+            if (!first)
+                throw new Error("No screen frame captured. Check Screen Recording permission on macOS or the desktop session on Windows.");
+            console.error(`[live] frame ${first.width}x${first.height} (desktop ${pixelWidth}x${pixelHeight}, jpeg ${first.jpeg.length} bytes)`);
+            if (abort.signal.aborted || voicePaused)
+                return;
+            const helpersDir = electron_1.app.isPackaged ? path.join(process.resourcesPath, "native") : path.join(electron_1.app.getAppPath(), "native");
+            liveExecutor = new native_1.NativeExecutor({ platform: process.platform, width: pixelWidth, height: pixelHeight, helpersDir, timeoutMs: 12_000 });
+        }
+        if (cfg.liveProvider === "none")
+            throw new Error("No live provider configured");
+        const backend = (0, live_1.createLiveBackend)(cfg.liveProvider, liveBackendOptions());
+        liveBackend = backend;
+        backend.onEvent((ev) => handleLiveEvent(ev, backend));
+        if (process.platform === "linux") {
+            // Pair the default mic with the speaker using echo cancellation so video
+            // or music playing on the laptop is subtracted before it reaches the
+            // model. Explicit inputs (for example tts_sink.monitor) are left alone.
+            let micInput = cfg.voiceInput;
+            if (micInput === "default" && !liveAec) {
+                const aec = await aecPromise;
+                if (aec && !voicePaused && !abort.signal.aborted) {
+                    liveAec = aec;
+                    micInput = aec.name;
+                    console.error("[live] echo cancel source", aec.name);
+                }
+                else if (aec) {
+                    void aec.cleanup();
+                }
+            }
+            else if (liveAec) {
+                micInput = liveAec.name;
+            }
+            if (!liveAudioGate)
+                liveAudioGate = new voice_1.LiveAudioGate();
+            const micToken = {};
+            liveMicToken = micToken;
+            const mic = new voice_1.RawMicStream({
+                input: micInput,
+                onPcm: (pcm) => {
+                    // Always route to the current backend so a socket-only reconnect
+                    // keeps using the same microphone stream.
+                    const active = liveBackend;
+                    if (!active || !liveReady)
+                        return;
+                    // Local speech gate: stream audio around speech only, dropping
+                    // silence and steady background audio instead of sending it all.
+                    const gated = liveAudioGate ? liveAudioGate.push(pcm) : pcm;
+                    if (!gated.length)
+                        return;
+                    const data = active.audioRate === 16000 ? gated : (0, live_1.resamplePcm16)(gated, 16000, active.audioRate);
+                    active.sendAudio(data);
+                },
+                onFatal: (err) => {
+                    // Identity check, not liveBackend: the mic can die during the socket
+                    // reconnect gap and after reconnect the stream would be dead.
+                    if (liveMicToken !== micToken)
+                        return;
+                    console.error("[live] mic failed:", err.message);
+                    sendBar({ type: "error", message: `Live microphone: ${err.message}` });
+                    const wasPaused = voicePaused;
+                    cleanupLive();
+                    if (!wasPaused && !quitting)
+                        scheduleLiveRestart(800);
+                },
+            });
+            liveMic = mic;
+            mic.start();
+        }
+        // Separate capture stream for local commands so the live model audio,
+        // echo cancellation and speech gate stay unchanged.
+        startLiveLocalLane();
+        void liveFrameLoop(bus, backend, abort.signal);
+        await Promise.race([
+            backend.ready,
+            new Promise((_, reject) => setTimeout(() => reject(new Error("Live connection timed out")), 15_000)),
+        ]);
+        if (abort.signal.aborted || voicePaused || liveBackend !== backend)
+            return;
+        liveReady = true;
+        setState("listening");
+        if (process.platform !== "linux")
+            sendBar({ type: "live-mic", active: true });
+        sendVoiceEvent("listening", { model: `${cfg.liveProvider}:${liveModelName()}` });
+        if (liveBus?.latest())
+            sendLiveFrame(backend, liveBus.latest().jpeg);
+        const testText = (process.env.OPENDIVE_LIVE_TEST_TEXT || "").trim();
+        if (testText) {
+            setTimeout(() => {
+                if (liveBackend === backend)
+                    backend.sendText(testText);
+            }, 1200);
+        }
+    }
+    catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error("[live] failed to start:", message);
+        const wasCaptureExit = captureExited;
+        cleanupLive();
+        if (!voicePaused && !quitting) {
+            if (wasCaptureExit) {
+                // Capture death during the first-frame wait: retry, do not fall back.
+                scheduleLiveRestart(800);
+            }
+            else {
+                sendBar({ type: "error", message: `Live unavailable: ${message}` });
+                // Linux can fall back to ffmpeg VAD + local Whisper; Windows/macOS keep
+                // the island usable for typed and local commands without a bad mic path.
+                if (process.platform === "linux" && cfg.voiceConfigured && !voiceListener)
+                    startListening();
+            }
+        }
+    }
+    finally {
+        // Early returns (paused/aborted) must not leak a portal, capture or AEC
+        // module that was created before the check.
+        if (!liveAec)
+            void aecPromise.then((a) => a?.cleanup()).catch(() => { });
+        // When capture death aborted startup, catch already cleaned up and
+        // scheduled a restart; a second cleanup here would clear that timer.
+        if (!captureExited && (voicePaused || abort.signal.aborted))
+            cleanupLive();
+        liveStarting = false;
+    }
+}
+function broadcastUpdateState() {
+    const data = { ...updateState, currentVersion: appVersion() };
+    sendBar({ type: "update", ...data });
+    if (settingsWin && !settingsWin.isDestroyed())
+        settingsWin.webContents.send("opendive:event", { type: "update", ...data });
+}
+function setUpdateState(next) {
+    updateState = { ...updateState, ...next };
+    broadcastUpdateState();
+}
+function setupUpdater() {
+    const updater = getAutoUpdater();
+    if (!updater) {
+        setUpdateState({ status: "unsupported", message: "Running from source. Packaged builds check GitHub Releases automatically." });
+        return;
+    }
+    updater.autoDownload = false;
+    updater.autoInstallOnAppQuit = true;
+    updater.on("checking-for-update", () => setUpdateState({ status: "checking", message: "Checking for updates..." }));
+    updater.on("update-available", (info) => setUpdateState({ status: "available", version: info.version, message: `Version ${info.version} is available.` }));
+    updater.on("update-not-available", () => setUpdateState({ status: "not-available", message: "You are on the latest version." }));
+    updater.on("download-progress", (p) => setUpdateState({ status: "downloading", percent: Math.round(p.percent), message: `Downloading update ${Math.round(p.percent)}%` }));
+    updater.on("update-downloaded", (info) => setUpdateState({ status: "downloaded", version: info.version, percent: 100, message: "Update downloaded. Install and restart to apply." }));
+    updater.on("error", (err) => setUpdateState({ status: "error", message: `Update check failed: ${String(err?.message || err).slice(0, 200)}` }));
+}
+async function checkForUpdates(silent = false) {
+    if (!electron_1.app.isPackaged) {
+        setUpdateState({ status: "unsupported", message: "Running from source. Packaged builds check GitHub Releases automatically." });
+        return;
+    }
+    if (updateState.status === "checking" || updateState.status === "downloading")
+        return;
+    if (silent && updateState.status === "not-available")
+        return;
+    try {
+        const updater = getAutoUpdater();
+        if (!updater)
+            return;
+        setUpdateState({ status: "checking", message: "Checking for updates..." });
+        await updater.checkForUpdates();
+    }
+    catch (err) {
+        setUpdateState({ status: "error", message: `Update check failed: ${String(err?.message || err).slice(0, 200)}` });
+    }
+}
+function settingsPayload() {
+    return {
+        version: appVersion(),
+        update: { ...updateState, currentVersion: appVersion() },
+        liveProvider: cfg.liveProvider,
+        liveProviderPreference,
+        liveConfigured: cfg.liveConfigured,
+        liveModel: liveModelName(),
+        geminiLiveModel: cfg.geminiLiveModel,
+        openaiRealtimeModel: cfg.openaiRealtimeModel,
+        openrouterLiveModel: cfg.openrouterLiveModel,
+        geminiKeySet: cfg.geminiApiKey.trim().length > 0,
+        openaiKeySet: cfg.openaiApiKey.trim().length > 0,
+        openrouterKeySet: cfg.openrouterApiKey.trim().length > 0,
+        deepseekKeySet: cfg.deepseekApiKey.trim().length > 0,
+        voiceAsrProvider: cfg.voiceAsrProvider,
+        whisperModel: cfg.whisperModel ? path.basename(cfg.whisperModel) : "",
+        voiceConfigured: cfg.voiceConfigured,
+        voiceInput: cfg.voiceInput,
+        alwaysListen: cfg.alwaysListen,
+        glassLevel: cfg.glassLevel,
+        voicePaused,
+        capture: { width: cfg.captureWidth, height: cfg.captureHeight, fps: cfg.captureFps },
+        historyCount: liveHistory.length,
+        historySince: liveHistory.length ? liveHistory[0].ts : null,
+        shortcuts: { focus: "Ctrl+Shift+Space", stop: "Ctrl+Shift+Escape", voice: "Ctrl+Shift+M" },
+        chromeAccessibility: { ...chromeAccessibility },
+        configDir: cfg.configDir,
+    };
+}
+function createSettingsWindow() {
+    if (settingsWin && !settingsWin.isDestroyed()) {
+        settingsWin.show();
+        settingsWin.focus();
+        broadcastUpdateState();
+        return;
+    }
+    const display = electron_1.screen.getPrimaryDisplay();
+    const area = display.workArea;
+    const width = 540;
+    const height = Math.min(780, Math.max(640, area.height - 70));
+    settingsWin = new electron_1.BrowserWindow({
+        x: area.x + Math.round((area.width - width) / 2),
+        y: area.y + Math.max(20, Math.round((area.height - height) / 2)),
+        width,
+        height,
+        frame: false,
+        transparent: true,
+        backgroundColor: "#00000000",
+        alwaysOnTop: true,
+        skipTaskbar: true,
+        resizable: false,
+        movable: true,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        hasShadow: false,
+        show: false,
+        title: "Opendive Settings",
+        icon: APP_ICON,
+        webPreferences: {
+            preload: path.join(__dirname, "preload.js"),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: false,
+            backgroundThrottling: false,
+        },
+    });
+    settingsWin.setAlwaysOnTop(true, "floating");
+    settingsWin.once("ready-to-show", () => {
+        settingsWin?.show();
+        settingsWin?.focus();
+        broadcastUpdateState();
+        broadcastChromeAccessibility();
+        void checkChromeAccessibility();
+        if (electron_1.app.isPackaged && updateState.status === "idle")
+            void checkForUpdates(true);
+    });
+    settingsWin.on("closed", () => {
+        settingsWin = null;
+    });
+    void settingsWin.loadFile(path.join(__dirname, "renderer", "settings.html"));
+}
+function registerIpc() {
+    loadLiveHistory();
+    electron_1.ipcMain.handle("opendive:info", () => ({
+        version: appVersion(),
+        provider: cfg.provider,
+        model: cfg.model,
+        baseURL: cfg.baseURL,
+        actorConfigured: cfg.actorConfigured,
+        deepseekConfigured: cfg.deepseekConfigured,
+        nvidiaConfigured: cfg.nvidiaConfigured,
+        verifierModel: cfg.verifierModel,
+        voiceConfigured: cfg.voiceConfigured,
+        voiceAutoSubmit: cfg.voiceAutoSubmit,
+        voiceAsrProvider: cfg.voiceAsrProvider,
+        voiceAsrLabel: cfg.voiceAsrProvider === "whisper"
+            ? "Whisper local"
+            : cfg.voiceAsrProvider === "deepseek"
+                ? "DeepSeek ASR"
+                : cfg.voiceAsrProvider === "nim"
+                    ? "NIM Omni"
+                    : "off",
+        voiceAsrModel: cfg.voiceAsrModel,
+        glassLevel: cfg.glassLevel,
+        liveConfigured: cfg.liveConfigured,
+        liveActive: Boolean(liveBackend && liveReady),
+        liveRendererMic: process.platform !== "linux",
+        liveProvider: cfg.liveProvider,
+        liveModel: liveModelName(),
+        liveLabel: cfg.liveProvider === "gemini"
+            ? `Gemini Live (${cfg.geminiLiveModel})`
+            : cfg.liveProvider === "openai"
+                ? `OpenAI Realtime (${cfg.openaiRealtimeModel})`
+                : cfg.liveProvider === "openrouter"
+                    ? `OpenRouter realtime (${cfg.openrouterLiveModel})`
+                    : "off",
+        alwaysListen: cfg.alwaysListen,
+        virtualDefault: cfg.virtual,
+        capture: { width: cfg.captureWidth, height: cfg.captureHeight, fps: cfg.captureFps },
+        shortcuts: { focus: "Ctrl+Shift+Space", stop: "Ctrl+Shift+Escape", voice: "Ctrl+Shift+M" },
+        chromeAccessibility: { ...chromeAccessibility },
+    }));
+    electron_1.ipcMain.handle("opendive:start", (_evt, payload) => {
+        if (typeof payload === "string")
+            return startTask(payload, false);
+        return startTask(payload?.task || "", payload?.virtual === true);
+    });
+    electron_1.ipcMain.handle("opendive:history", () => liveHistory.slice(-20));
+    electron_1.ipcMain.on("opendive:audio-chunk", (_evt, chunk) => {
+        const backend = liveBackend;
+        if (!backend || !liveReady || voicePaused || !chunk)
+            return;
+        const raw = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (!raw.length)
+            return;
+        // Same local speech gate as the Linux mic path (renderer mic parity).
+        if (!liveAudioGate)
+            liveAudioGate = new voice_1.LiveAudioGate();
+        const gated = liveAudioGate.push(raw);
+        if (!gated.length)
+            return;
+        const data = backend.audioRate === 16000 ? gated : (0, live_1.resamplePcm16)(gated, 16000, backend.audioRate);
+        backend.sendAudio(data);
+    });
+    electron_1.ipcMain.on("opendive:audio-error", (_evt, message) => {
+        console.error("[live] renderer mic:", message);
+        sendBar({ type: "error", message: `Microphone: ${message}` });
+    });
+    electron_1.ipcMain.handle("opendive:settings-open", () => {
+        createSettingsWindow();
+        return true;
+    });
+    electron_1.ipcMain.handle("opendive:settings", () => settingsPayload());
+    electron_1.ipcMain.handle("opendive:chrome-enable-accessibility", () => enableChromeAccessibility());
+    electron_1.ipcMain.handle("opendive:update-state", () => ({ ...updateState, currentVersion: appVersion() }));
+    electron_1.ipcMain.handle("opendive:update-check", async () => {
+        await checkForUpdates(false);
+        return { ...updateState, currentVersion: appVersion() };
+    });
+    electron_1.ipcMain.handle("opendive:update-download", async () => {
+        if (updateState.status !== "available")
+            return { ...updateState, currentVersion: appVersion() };
+        try {
+            const updater = getAutoUpdater();
+            if (!updater)
+                return { ...updateState, currentVersion: appVersion() };
+            setUpdateState({ status: "downloading", percent: 0, message: "Starting download..." });
+            await updater.downloadUpdate();
+        }
+        catch (err) {
+            setUpdateState({ status: "error", message: `Download failed: ${String(err?.message || err).slice(0, 200)}` });
+        }
+        return { ...updateState, currentVersion: appVersion() };
+    });
+    electron_1.ipcMain.handle("opendive:update-install", () => {
+        if (updateState.status !== "downloaded")
+            return false;
+        if (running || liveBackend || liveStarting)
+            return false;
+        setImmediate(() => {
+            quitting = true;
+            cleanupLive();
+            getAutoUpdater()?.quitAndInstall(false, true);
+        });
+        return true;
+    });
+    electron_1.ipcMain.handle("opendive:save-settings", async (_evt, patch) => {
+        if (!patch || typeof patch !== "object")
+            return { ok: false, error: "invalid settings" };
+        const settings = readJsonFile(SETTINGS_FILE);
+        const keys = readJsonFile(KEYS_FILE);
+        const modelKeys = ["geminiLiveModel", "openaiRealtimeModel", "openrouterLiveModel"];
+        for (const key of modelKeys) {
+            const value = patch[key];
+            if (typeof value === "string") {
+                const clean = value.trim();
+                if (!ALLOWED_LIVE_MODELS[key].includes(clean))
+                    return { ok: false, error: `Unsupported model for ${key}` };
+                cfg[key] = clean;
+                settings[key] = clean;
+            }
+        }
+        if (typeof patch.voiceInput === "string" && patch.voiceInput.trim()) {
+            const clean = patch.voiceInput.trim().slice(0, 120);
+            cfg.voiceInput = clean;
+            settings.voiceInput = clean;
+        }
+        const keyFields = [
+            ["geminiApiKey", "geminiApiKey"],
+            ["openaiApiKey", "openaiApiKey"],
+            ["openrouterApiKey", "openrouterApiKey"],
+            ["deepseekApiKey", "deepseekApiKey"],
+        ];
+        for (const [field, cfgField] of keyFields) {
+            const value = patch[field];
+            if (typeof value === "string" && value.trim()) {
+                const clean = value.trim();
+                if (clean.includes("\n") || clean.length > 500)
+                    return { ok: false, error: `Invalid key for ${field}` };
+                keys[field] = clean;
+                cfg[cfgField] = clean;
+            }
+        }
+        let providerChanged = false;
+        if (typeof patch.liveProvider === "string" && ["auto", "gemini", "openai", "openrouter", "none"].includes(patch.liveProvider)) {
+            liveProviderPreference = patch.liveProvider;
+            settings.liveProvider = patch.liveProvider;
+        }
+        const nextLive = resolveLiveProvider(liveProviderPreference);
+        providerChanged = nextLive !== cfg.liveProvider;
+        cfg.liveProvider = nextLive;
+        cfg.liveConfigured = nextLive !== "none";
+        refreshDerivedConfig();
+        if (typeof patch.glassLevel === "number" && Number.isFinite(patch.glassLevel)) {
+            cfg.glassLevel = Math.max(0, Math.min(100, Math.round(patch.glassLevel)));
+            settings.glassLevel = cfg.glassLevel;
+            sendBar({ type: "appearance", glassLevel: cfg.glassLevel });
+            if (settingsWin && !settingsWin.isDestroyed()) {
+                settingsWin.webContents.send("opendive:event", { type: "appearance", glassLevel: cfg.glassLevel });
+            }
+        }
+        if (typeof patch.alwaysListen === "boolean") {
+            cfg.alwaysListen = patch.alwaysListen;
+            settings.alwaysListen = patch.alwaysListen;
+            if (!patch.alwaysListen && !voicePaused) {
+                voicePaused = true;
+                if (liveRestartTimer) {
+                    clearTimeout(liveRestartTimer);
+                    liveRestartTimer = null;
+                }
+                cleanupLive();
+                const listener = voiceListener;
+                voiceListener = null;
+                listener?.stop();
+                sendVoiceEvent("idle");
+                setState("idle", "Voice paused");
+            }
+            else if (patch.alwaysListen && voicePaused) {
+                voicePaused = false;
+                if (cfg.liveConfigured)
+                    void startLiveSession();
+                else if (cfg.voiceConfigured)
+                    startListening();
+            }
+        }
+        writeJsonFile(SETTINGS_FILE, settings);
+        writeJsonFile(KEYS_FILE, keys);
+        if (providerChanged && !voicePaused) {
+            cleanupLive();
+            const listener = voiceListener;
+            voiceListener = null;
+            listener?.stop();
+            if (cfg.liveConfigured)
+                void startLiveSession();
+            else if (cfg.voiceConfigured)
+                startListening();
+        }
+        // Keep the island and settings panel in sync with any changed fields.
+        sendBar({ type: "appearance", glassLevel: cfg.glassLevel });
+        return { ok: true, settings: settingsPayload() };
+    });
+    electron_1.ipcMain.handle("opendive:clear-history", () => {
+        liveHistory = [];
+        saveLiveHistory();
+        return { ok: true, settings: settingsPayload() };
+    });
+    electron_1.ipcMain.on("opendive:settings-close", () => {
+        if (settingsWin && !settingsWin.isDestroyed())
+            settingsWin.close();
+    });
+    electron_1.ipcMain.on("opendive:bar-interactive", (evt, on) => {
+        if (!bar || bar.isDestroyed() || evt.sender !== bar.webContents)
+            return;
+        if (on) {
+            bar.setFocusable(true);
+            bar.show();
+            bar.focus();
+        }
+        else {
+            setBarFocusable(false);
+        }
+    });
+    electron_1.ipcMain.on("opendive:resize", (_evt, size) => {
+        if (!bar || bar.isDestroyed())
+            return;
+        const display = electron_1.screen.getPrimaryDisplay();
+        const b = display.bounds;
+        const width = Math.max(200, Math.min(700, Math.round(Number(size?.width) || 240)));
+        const height = Math.max(48, Math.min(480, Math.round(Number(size?.height) || 64)));
+        bar.setBounds({
+            x: b.x + Math.round((b.width - width) / 2),
+            y: b.y + 14,
+            width,
+            height,
+        }, false);
+    });
+    electron_1.ipcMain.handle("opendive:stop", async () => {
+        await stopActive("Stopped by user");
+        return true;
+    });
+    electron_1.ipcMain.handle("opendive:voice-toggle", () => {
+        void toggleVoice();
+        return { ok: true };
+    });
+    electron_1.ipcMain.handle("opendive:quit", async () => {
+        quitting = true;
+        await stopActive("Application quitting");
+        cleanupLive();
+        cleanupPlatform();
+        shutdownAtspiBridge();
+        setTimeout(() => electron_1.app.quit(), 80);
+        return true;
+    });
+    electron_1.ipcMain.on("opendive:confirm-response", (_evt, id, approved) => {
+        resolveConfirm(Number(id), approved === true);
+    });
+}
+function setupTray() {
+    if (tray || !APP_ICON)
+        return;
+    try {
+        const image = electron_1.nativeImage.createFromPath(APP_ICON);
+        if (image.isEmpty())
+            return;
+        tray = new electron_1.Tray(image.resize({ width: 18, height: 18 }));
+        tray.setToolTip("Opendive");
+        tray.setContextMenu(electron_1.Menu.buildFromTemplate([
+            {
+                label: "Show Opendive",
+                click: () => {
+                    if (!bar || bar.isDestroyed())
+                        return;
+                    bar.show();
+                    bar.setFocusable(true);
+                    bar.focus();
+                },
+            },
+            { label: "Stop session", click: () => void stopActive("Stopped from tray") },
+            { label: "Check for updates", click: () => void checkForUpdates(false) },
+            { type: "separator" },
+            {
+                label: "Quit Opendive",
+                click: () => {
+                    quitting = true;
+                    void stopActive("Application quitting").finally(() => electron_1.app.quit());
+                },
+            },
+        ]));
+        tray.on("click", () => {
+            if (!bar || bar.isDestroyed())
+                return;
+            bar.show();
+            bar.setFocusable(true);
+            bar.focus();
+        });
+    }
+    catch {
+        /* tray is best effort on Linux desktop environments */
+    }
+}
+function registerShortcuts() {
+    try {
+        const focusOk = electron_1.globalShortcut.register("CommandOrControl+Shift+Space", () => {
+            if (!bar || bar.isDestroyed())
+                return;
+            bar.show();
+            bar.setFocusable(true);
+            bar.focus();
+        });
+        const stopOk = electron_1.globalShortcut.register("CommandOrControl+Shift+Escape", () => {
+            void stopActive("Stopped by hotkey");
+        });
+        const voiceOk = electron_1.globalShortcut.register("CommandOrControl+Shift+M", () => {
+            void toggleVoice();
+        });
+        sendBar({ type: "shortcuts", focus: focusOk, stop: stopOk, voice: voiceOk });
+    }
+    catch {
+        /* shortcuts are best-effort on Wayland */
+    }
+}
+electron_1.app.whenReady().then(() => {
+    setupUpdater();
+    registerIpc();
+    createWindows();
+    setupTray();
+    if (electron_1.app.isPackaged)
+        setTimeout(() => void checkForUpdates(true), 4500);
+    writePidFile();
+    setState("idle");
+    setTimeout(() => {
+        if (cfg.liveConfigured) {
+            sendBar({ type: "notice", message: `Live voice + screen: ${cfg.liveProvider}:${liveModelName()}` });
+        }
+        else if (!cfg.actorConfigured) {
+            sendBar({ type: "notice", message: "No live or actor API key in .env - add GEMINI_API_KEY or OPENAI_API_KEY for live voice + screen, or tick Simulate for a dry run." });
+        }
+        else {
+            sendBar({
+                type: "notice",
+                message: `Actor: ${cfg.provider} ${cfg.model}. Add a live key (GEMINI_API_KEY or OPENAI_API_KEY) for continuous live voice + screen.`,
+            });
+        }
+        registerShortcuts();
+        void checkChromeAccessibility();
+        if (!chromeAccessibilityTimer) {
+            chromeAccessibilityTimer = setInterval(() => void checkChromeAccessibility(), 60_000);
+            chromeAccessibilityTimer.unref?.();
+        }
+        const auto = (process.env.OPENDIVE_AUTOSTART || "").trim();
+        if (auto) {
+            const virtual = ["1", "true", "yes"].includes((process.env.OPENDIVE_SIMULATE || "").toLowerCase());
+            setTimeout(() => {
+                void startTask(auto, virtual);
+            }, 900);
+        }
+        // Continuous live voice + screen when a realtime key exists; otherwise
+        // fall back to local Whisper VAD listening as soon as the app opens.
+        if (!voicePaused && cfg.liveConfigured) {
+            setTimeout(() => {
+                if (!voicePaused && !liveBackend && !liveStarting)
+                    void startLiveSession();
+            }, auto ? 1800 : 350);
+        }
+        else if (!voicePaused && cfg.voiceConfigured && process.platform === "linux") {
+            setTimeout(() => {
+                if (!voicePaused && !voiceListener)
+                    startListening();
+            }, auto ? 1400 : 250);
+        }
+    }, 700);
+});
+process.on("SIGUSR1", () => {
+    void stopActive("Stopped from CLI");
+});
+process.on("SIGTERM", () => {
+    quitting = true;
+    void stopActive("Application terminating").finally(() => electron_1.app.quit());
+});
+electron_1.app.on("before-quit", () => {
+    quitting = true;
+    voicePaused = true;
+    if (chromeAccessibilityTimer) {
+        clearInterval(chromeAccessibilityTimer);
+        chromeAccessibilityTimer = null;
+    }
+    if (liveRestartTimer) {
+        clearTimeout(liveRestartTimer);
+        liveRestartTimer = null;
+    }
+    cleanupLive();
+    if (tray) {
+        try {
+            tray.destroy();
+        }
+        catch {
+            /* ignore */
+        }
+        tray = null;
+    }
+    if (voiceRestartTimer) {
+        clearTimeout(voiceRestartTimer);
+        voiceRestartTimer = null;
+    }
+    voiceAbort?.abort();
+    const listener = voiceListener;
+    voiceListener = null;
+    listener?.stop();
+    activeAbort?.abort();
+    cleanupPlatform();
+    shutdownAtspiBridge();
+    removePidFile();
+});
+electron_1.app.on("will-quit", () => {
+    shutdownAtspiBridge();
+    electron_1.globalShortcut.unregisterAll();
+    removePidFile();
+});
+process.on("exit", () => {
+    shutdownAtspiBridge();
+});
+electron_1.app.on("window-all-closed", () => {
+    electron_1.app.quit();
+});

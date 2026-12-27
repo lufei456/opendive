@@ -1,0 +1,73 @@
+{
+  "format": 1,
+  "title": {
+    "en": "dsh-opendive index",
+    "zh": "dsh-opendive 插件索引"
+  },
+  "description": {
+    "en": "OpenDive desktop control for DeepSeek Harness",
+    "zh": "DeepSeek Harness 的 OpenDive 桌面控制插件"
+  },
+  "metadata": {
+    "categories": {
+      "desktop": {
+        "title": {
+          "en": "Desktop",
+          "zh": "桌面控制"
+        }
+      }
+    },
+    "labels": {
+      "linux": {
+        "title": {
+          "en": "Linux",
+          "zh": "Linux"
+        }
+      },
+      "computer-use": {
+        "title": {
+          "en": "Computer use",
+          "zh": "电脑操作"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "dsh-opendive",
+      "title": {
+        "en": "OpenDive Desktop Control",
+        "zh": "OpenDive 桌面控制"
+      },
+      "description": {
+        "en": "Let DeepSeek Harness see and control the Linux desktop: screenshots, clicks, typing, dragging, scrolling, app launching and AT-SPI control lookup.",
+        "zh": "让 DeepSeek Harness 看见并操控 Linux 桌面：截图、点击、输入、拖拽、滚轮、启动应用与 AT-SPI 控件查找。"
+      },
+      "icon": "icon.png",
+      "author": "fat-dragon",
+      "homepage": "https://github.com/lufei456/opendive#readme",
+      "repository": {
+        "url": "https://github.com/lufei456/opendive"
+      },
+      "metadata": {
+        "category": "desktop",
+        "labels": [
+          "linux",
+          "computer-use"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1798382610,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+          }
+        }
+      ]
+    }
+  ]
+}

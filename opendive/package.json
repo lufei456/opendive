@@ -1,0 +1,8 @@
+{
+  "name": "opendive-runtime-subset",
+  "version": "0.2.3",
+  "private": true,
+  "description": "Runtime subset of OpenDive (compiled dist + Linux native helper) bundled for dsh-opendive",
+  "license": "MIT",
+  "type": "commonjs"
+}

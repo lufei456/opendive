@@ -1,0 +1,19 @@
+# dsh-opendive bundle patch（DSH 组合包补丁）
+# 通过 DSH 内置的 @deepseek-ai/dsh-mcp-client 挂载一个 stdio MCP 服务器。
+# 路径从 profileContext 推导，包安装到哪个 profile 就指向哪里。
+- insert:
+    - id: mcp-opendive
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: opendive
+        transport: stdio
+        command: !!js process.execPath
+        args:
+          - !!js "ctx.get('profileContext').dir + '/node_modules/dsh-opendive/opendive-mcp/server.js'"
+        cwd: !!js "ctx.get('profileContext').dir + '/node_modules/dsh-opendive/opendive-mcp'"
+        env:
+          OPENDIVE_MCP_BACKEND: auto
+        toolCallTimeoutMs: 180000
+        failOnStartupError: false
+        reconnect:
+          enabled: true
